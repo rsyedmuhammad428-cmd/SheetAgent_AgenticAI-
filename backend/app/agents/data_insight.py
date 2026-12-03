@@ -263,6 +263,18 @@ def _priority(info: ColumnInfo, domain: str) -> int:
     return 999
 
 
+def _qualifier(info: ColumnInfo) -> int:
+    """Average > max/high > plain > min/low, for twins like Min_/Max_Temperature."""
+    t = set(info.tokens)
+    if t & {"avg", "average", "mean"}:
+        return 0
+    if t & {"max", "maximum", "high", "highest", "peak"}:
+        return 1
+    if t & {"min", "minimum", "low", "lowest"}:
+        return 3
+    return 2
+
+
 def _cv(nums: list[float]) -> float:
     nums = _clean(nums)
     if len(nums) < 2:
@@ -328,7 +340,7 @@ def build_plan(
     if not metric:
         metric = pick(hint)
     if not metric and numeric:
-        metric = sorted(numeric, key=lambda i: (_priority(i, domain), -_cv(i.numbers)))[0]
+        metric = sorted(numeric, key=lambda i: (_priority(i, domain), _qualifier(i), -_cv(i.numbers)))[0]
         if _priority(metric, domain) < 999:
             reason_bits.append(f"**{metric.name}** is the key {_DOMAIN_WORD[domain]}")
         else:
@@ -336,7 +348,7 @@ def build_plan(
     if metric:
         domain = _domain_of(metric) or domain
 
-    secondary = [i.name for i in sorted(numeric, key=lambda i: (_priority(i, domain), -_cv(i.numbers)))
+    secondary = [i.name for i in sorted(numeric, key=lambda i: (_priority(i, domain), _qualifier(i), -_cv(i.numbers)))
                  if metric is None or i.name != metric.name][:3]
 
     # Axes.

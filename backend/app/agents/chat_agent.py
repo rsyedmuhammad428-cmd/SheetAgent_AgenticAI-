@@ -201,6 +201,34 @@ def _style_choice(decision: RouterDecision, state: ChatState) -> tuple[Optional[
     return theme, decision.chart_type
 
 
+_BLANK_WORDS = re.compile(
+    r"\b(template|blank|empty|sample|dummy|example|from scratch|new (?:sheet|workbook|tracker))\b", re.I)
+
+
+def _wants_blank_template(msg: str) -> bool:
+    """The user asked for a fresh layout rather than a sheet of their data."""
+    return bool(_BLANK_WORDS.search(msg or ""))
+
+
+_DATA_REFERENCE = re.compile(
+    r"\b(this|these|that|it|above|attached|uploaded|my data|the data|same|file|dashboard|"
+    r"report|chart|graph|plot|analy[sz]e|analysis|visuali[sz]e|summary|summari[sz]e|insights?)\b",
+    re.I)
+
+
+def _refers_to(msg: str, name: str = "", columns: Optional[list[str]] = None) -> bool:
+    """Does the message talk about existing data (a file/sheet), not a new idea?"""
+    from app.agents.data_insight import instruction_text, tokens
+    text = instruction_text(msg)
+    if _DATA_REFERENCE.search(text):
+        return True
+    words = {w for w in tokens(text) if len(w) > 3}
+    names = {w for w in tokens(Path(name).stem if name else "") if len(w) > 3}
+    for c in columns or []:
+        names |= {w for w in tokens(c) if len(w) > 3}
+    return bool(words & names)
+
+
 def _remember_style(state: ChatState, theme_id: Optional[str], chart_type: Optional[str]) -> None:
     if theme_id:
         state.preferences["theme_id"] = theme_id
@@ -275,16 +303,26 @@ async def _create_or_extract(
     rows: list[dict] = []
     source = ""
     file_text = ""
-    use_file = state.active_file is not None and (
-        decision.action == "extract" or decision.source == "file")
+    # Real data always beats a template. The planner's "source" is only a hint:
+    # small models often say "none" while the user's file/sheet is right there.
+    blank = _wants_blank_template(msg)
+    f = state.active_file
+    use_file = f is not None and (
+        decision.action == "extract" or decision.source == "file"
+        or (not blank and _refers_to(msg, f.name, f.columns)))
 
     # 1. Data pasted in the message (local CSV parse first: exact and instant)
-    if inline and decision.source != "file":
+    if inline:
         rows = parse_csv_text(msg)
-        if not rows:
+        if not rows and decision.source != "file":
             await ws_manager.send_log(sid, "SheetAgent", "Extracting data from your message...")
             rows = await _llm_rows_from_text(msg)
         source = "message" if rows else ""
+        if not rows and not use_file:
+            return ChatResponse(
+                "⚠️ I couldn't read the data you pasted as a table, so I didn't build a sheet "
+                "(I won't fill it with sample values). Please paste it as CSV with a header row, "
+                "e.g. `Date,City,Temperature`, or upload it as a file.", Intent.QUESTION)
 
     # 2. Data from the uploaded file
     if not rows and use_file:
@@ -293,8 +331,20 @@ async def _create_or_extract(
             rows = extracted["rows"]
             file_text = extracted["text"]
             source = f"upload:{state.active_file.name}"
-            if not rows and decision.action == "extract":
+            if extracted.get("missing"):
+                return ChatResponse(
+                    f"⚠️ I can no longer open **{state.active_file.name}** — the server was "
+                    "restarted and cleared temporary uploads. Please upload the file again "
+                    "(or paste the data) and I'll build the sheet from it.", Intent.QUESTION)
+            if not rows:
                 return _no_table_found(state)
+
+    # 3. The current sheet ("now make a dashboard of this")
+    cur = state.workbook
+    if not rows and not blank and cur is not None and cur.rows and cur.source != "template" \
+            and (decision.source == "workbook" or _refers_to(msg, cur.title, cur.columns)):
+        rows = [dict(r) for r in state.workbook.rows]
+        source = state.workbook.source or "workbook"
 
     from app.agents.intelligence_engine import intelligence_engine
     history = [{"role": t.role, "content": t.content} for t in state.recent_history(6)]
@@ -360,8 +410,16 @@ async def _ensure_file_extracted(state: ChatState) -> Optional[dict]:
     from app.agents.file_extractor import file_extractor
     from app.services.ws_manager import ws_manager
 
+    if not f.path or not Path(f.path).exists():
+        # e.g. the server restarted and its temporary upload folder was cleared
+        logger.warning("Active file missing on disk: %s", f.path)
+        return {"rows": [], "text": "", "missing": True}
+
     await ws_manager.send_log(state.session_id, "SheetAgent", f"Reading {f.name}...")
     result = await file_extractor.extract(f.path, state.session_id)
+    if result.get("success") is False and not result.get("extracted_data"):
+        # Don't cache a failed read as "no data": the next message retries.
+        return {"rows": [], "text": result.get("extracted_text") or "", "failed": True}
     rows = result.get("extracted_data") or []
     text = result.get("extracted_text") or ""
     if not rows and text.strip() and not text.startswith(("Unsupported", "Error")):
