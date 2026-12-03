@@ -43,6 +43,7 @@ class RouterDecision(BaseModel):
     title: Optional[str] = None
     theme: Optional[str] = None
     chart_type: Optional[str] = None
+    focus_column: Optional[str] = None  # column the dashboard/chart should be about
     wants_style_picker: bool = False
     source: Literal["none", "message", "file", "workbook"] = "none"
     summary: str = ""
@@ -99,6 +100,7 @@ OPERATIONS (for "edit"; use exact column names from the workbook; row numbers ar
 {"op":"remove_duplicates","columns":null}
 {"op":"add_total_row"} {"op":"add_average_row"} {"op":"remove_summary_rows"}
 {"op":"set_title","title":"Q3 Sales"} {"op":"set_theme","theme":"green"} {"op":"set_chart","chart_type":"pie"}
+{"op":"set_chart","chart_type":"auto","column":"CGPA"}  (base the dashboard + chart on a column)
 Condition ops: == != > >= < <= contains not_contains startswith endswith is_empty not_empty in not_in
 Formula syntax: column names in [brackets]; + - * / ; IF, AND, OR, NOT, ROUND, ABS, MIN, MAX, SUM, AVERAGE, LEN, UPPER, LOWER, CONCAT.
 
@@ -116,13 +118,15 @@ EXAMPLES
 "average salary by department?" -> {"action":"analyze","analysis":[{"func":"average","column":"Salary","group_by":"Department"}]}
 
 STYLE: theme is one of blue, pink, green, orange, purple, teal, brown, dark (map colour
-words: red->pink, navy->blue, black->dark). chart_type is bar, line or pie. Set them only
+words: red->pink, navy->blue, black->dark). chart_type is bar, line or pie (leave null to let SheetAgent pick the best chart for the
+data). focus_column: the exact column the user wants the dashboard/chart based on
+("dashboard according to CGPA" -> "CGPA"), else null. Set theme/chart_type only
 when the user mentions them. Set wants_style_picker=true only if the user asks to choose
 a style/theme from options.
 
 Return JSON:
 {"action":"...","operations":[],"analysis":[],"clarification_question":null,
- "title":null,"theme":null,"chart_type":null,"wants_style_picker":false,
+ "title":null,"theme":null,"chart_type":null,"focus_column":null,"wants_style_picker":false,
  "source":"none|message|file|workbook","summary":"one short sentence of what you will do"}"""
 
 
@@ -208,7 +212,7 @@ _NUMERIC_QUESTION = ("total", "sum", "average", "avg", "mean", "median", "highes
 def _repair_edit_ops(d: RouterDecision, lower: str) -> None:
     """Fix common small-model mistakes in edit plans, using the user's own words."""
     styled = any(re.search(rf"\b{w}\b", lower) for w in _STYLE_WORDS)
-    charted = bool(re.search(r"\b(chart|graph)\b", lower))
+    charted = bool(re.search(r"\b(chart|graph|dashboard|plot|visuali[sz]e|visual)\b", lower))
     theme = _find(lower, THEME_IDS) or (d.theme if styled else None)
     chart = (_find(lower, CHART_TYPES) or d.chart_type) if charted else None
 

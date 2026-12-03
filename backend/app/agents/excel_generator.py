@@ -246,15 +246,18 @@ async def generate_excel(
     theme: dict | None = None,
     graph_type: str | None = None,
     output_dir: Path | None = None,
+    focus_column: str | None = None,
 ) -> Path:
     """
     Generate a professional Excel file.
 
-    Phase 7 change: if real_data is provided, the first data sheet is written
-    directly from real_data using the ACTUAL column keys — no column-name
-    matching check that can fail.
+    Real data is written as-is using its own column names. When there is real
+    data, a DataPlan (app.agents.data_insight) picks the main metric
+    (focus_column if given), the label axis and the chart type; the Dashboard
+    and Charts sheets are built from it.
 
-    HITL additions: theme and graph_type override Gemini defaults when provided.
+    graph_type: "bar" | "line" | "pie" forces the chart type, "auto" lets the
+    plan decide, None builds charts only from the design (legacy callers).
     """
     # ── Real Data Pre-parsing Engine ────────────────────────────────────────────────────────
     # Safely convert raw text-based JSON/markdown strings into standard structured arrays
@@ -309,6 +312,7 @@ async def generate_excel(
             logger.info(f"[HITL] Overriding chart type → {mapped}")
 
     has_real_data = bool(real_data and len(real_data) > 0)
+    plan = None
 
     # Summary sheet
     if design.get("has_summary_sheet", True):
@@ -328,9 +332,16 @@ async def generate_excel(
             real_headers = []
 
         if real_headers:
+            from app.agents.data_insight import build_plan
             sheet_name = sheets[0]["name"] if sheets else "Data"
             _build_real_data_sheet(wb, sheet_name, real_headers, real_data, selected_theme, design=design)
-            _build_analytics_dashboard(wb, real_data, real_headers, selected_theme, design)
+            plan_rows = _without_summary_rows(real_data)
+            plan = build_plan(
+                plan_rows, real_headers,
+                focus=focus_column or design.get("focus_column"),
+                chart_type=graph_type if graph_type in ("bar", "line", "pie") else None,
+            ) if plan_rows else None
+            _build_analytics_dashboard(wb, plan, selected_theme, design)
             logger.info(f"[Phase7] Real data sheet: {len(real_data)} rows × {len(real_headers)} cols — headers: {real_headers}")
 
             # Remaining sheets use sample data
@@ -351,8 +362,10 @@ async def generate_excel(
         for sheet_spec in sheets:
             _build_data_sheet(wb, sheet_spec, selected_theme, design, real_data=None)
 
-    # Charts sheet
-    if design.get("charts"):
+    # Charts sheet: from the plan when the caller wants a chart, else from the design.
+    if plan is not None and graph_type:
+        _build_plan_chart_sheet(wb, plan, selected_theme)
+    elif design.get("charts"):
         _build_charts_sheet(wb, design, design["charts"])
 
     # Conditional formatting
@@ -433,6 +446,16 @@ def _build_real_data_sheet(
         c.border    = brd
         ws.column_dimensions[get_column_letter(ci)].width = max(len(str(header)) + 6, 14)
         
+    from app.agents.data_insight import MEASURE, SHARE, profile_column
+    plain_rows = _without_summary_rows(real_data)
+    col_infos = {h: profile_column(h, plain_rows) for h in headers}
+
+    # Fit column widths to content (dates/times no longer show as ########).
+    for ci, header in enumerate(headers, 1):
+        longest = max([len(str(header))] + [len(str(r.get(header, "") or ""))
+                                            for r in plain_rows[:300] if isinstance(r, dict)])
+        ws.column_dimensions[get_column_letter(ci)].width = min(max(longest + 4, 12), 48)
+
     # ── Data rows ─────────────────────────────────────────────────────────────
     numeric_cols: set[int] = set()
     percentage_cols: set[int] = set()
@@ -498,14 +521,24 @@ def _build_real_data_sheet(
         c.alignment = Alignment(horizontal="center", vertical="center")
         
         header_lower = str(headers[ci-1]).lower() if ci <= len(headers) else ""
-        
-        skip_sum_words = ["year", "date", "month", "id", "code", "serial", "phone", "zip", "age", "rank"]
-        should_skip_sum = any(word in header_lower for word in skip_sum_words)
-        
+        info = col_infos.get(headers[ci - 1])
+        htoks = set(info.tokens) if info else set()
+
+        should_skip_sum = bool(info and (info.is_id or info.kind in ("date", "time", "text"))) \
+            or bool(htoks & {"year", "date", "month", "age", "rank"})
+        average_instead = bool(htoks & (MEASURE | SHARE | {"cgpa", "gpa", "sgpa", "rate", "rating",
+                                                           "average", "avg", "mean", "price", "score"}))
+
         if ci == 1:
-            c.value = "TOTAL / SUMMARY"
+            c.value = "TOTAL / AVERAGE" if any(
+                col_infos.get(h) and set(col_infos[h].tokens) & (MEASURE | SHARE | {"cgpa", "gpa"})
+                for h in headers) else "TOTAL / SUMMARY"
         elif should_skip_sum:
             pass # Leave blank
+        elif ci in numeric_cols and average_instead and ci not in percentage_cols:
+            col_letter = get_column_letter(ci)
+            c.value = f"=ROUND(AVERAGE({col_letter}{data_start_row}:{col_letter}{last_data_row}),2)"
+            c.number_format = "#,##0.00"
         elif ci in percentage_cols or "percentage" in header_lower or "pct" in header_lower:
             col_letter = get_column_letter(ci)
             c.value         = f"=AVERAGE({col_letter}{data_start_row}:{col_letter}{last_data_row})"
@@ -1038,418 +1071,339 @@ def _apply_conditional_format(ws, rule: dict):
     except Exception as e:
         logger.warning(f"Conditional format error: {e}")
 
-def _safe_float(val):
-    try:
-        return float(str(val).replace(",", "").replace("$", "").replace("%", "").strip())
-    except (ValueError, TypeError):
-        return 0.0
+# ─────────────────────────────────────────────────────────────────────────────
+# Dashboard + chart driven by data_insight.DataPlan
+# ─────────────────────────────────────────────────────────────────────────────
 
-def _build_analytics_dashboard(wb: Workbook, real_data: list, headers: list, theme: dict, design: dict = None):
-    if not real_data: return
-    headers_lower = [str(h).lower() for h in headers]
-    
-    finance_cols = [h for h in headers_lower if "revenue" in h or "profit" in h or "sales" in h or "margin" in h or "cost" in h or "salary" in h or "budget" in h or "fee" in h]
-    performance_cols = [h for h in headers_lower if "score" in h or "mark" in h or "rating" in h or "grade" in h or "gpa" in h]
-    
-    is_financial = len(finance_cols) > 0
-    is_performance = len(performance_cols) > 0 and not is_financial
-    
-    # ── Try to get explicit columns from design ──
-    explicit_val = None
-    explicit_cat = None
-    if design and design.get("charts"):
-        c = design["charts"][0]
-        v_col = c.get("value_column", "").strip()
-        c_col = c.get("category_column", "").strip()
-        if v_col:
-            explicit_val = next((h for h in headers if str(h).lower() == v_col.lower()), None)
-            if not explicit_val:
-                explicit_val = next((h for h in headers if v_col.lower() in str(h).lower()), None)
-        if c_col:
-            explicit_cat = next((h for h in headers if str(h).lower() == c_col.lower()), None)
-            if not explicit_cat:
-                explicit_cat = next((h for h in headers if c_col.lower() in str(h).lower()), None)
+_SUMMARY_LABELS = {"TOTAL", "AVERAGE", "TOTAL / SUMMARY", "SUMMARY", "GRAND TOTAL"}
 
-    if not is_financial and not is_performance:
-        _id_like_words  = {"id", "no", "ref", "code", "num", "number", "reference"}
-        _id_like_substr = ("serial", "uuid", "zipcode", "phone")
-        numeric_cols = []
-        for h in headers:
-            h_lower = str(h).strip().lower()
-            
-            # Use explicit value if provided, ignoring ID heuristics
-            if explicit_val and str(h).lower() == explicit_val.lower():
-                numeric_cols.append(h)
-                break
-                
-            # Improved ID detection for CamelCase like "EmployeeID"
-            is_id = False
-            for w in _id_like_words:
-                if h_lower == w or h_lower.endswith(w) or h_lower.startswith(w + "_"):
-                    is_id = True
-                    break
-            if any(s in h_lower for s in _id_like_substr):
-                is_id = True
-                
-            if is_id:
-                continue
-                
-            for row in real_data[:5]:
-                val = row.get(h)
-                if isinstance(val, (int, float)):
-                    numeric_cols.append(h)
-                    break
-                elif str(val).replace(",", "").replace(".", "").replace("%", "").replace("$", "").strip().replace("-", "", 1).isdigit():
-                    numeric_cols.append(h)
-                    break
-        if not numeric_cols:
-            # Fall back to including ID-like columns rather than showing nothing
-            for h in headers:
-                if h == name_key: continue
-                for row in real_data[:5]:
-                    val = row.get(h)
-                    if isinstance(val, (int, float)):
-                        numeric_cols.append(h)
-                        break
-        if not numeric_cols:
-            return # No numeric columns to summarize
-        
-        # Sort numeric columns by importance so we pick "Total", "Profit", etc. over arbitrary columns
-        importance_keywords = ["total", "profit", "revenue", "sales", "margin", "cost", "salary", "budget", "fee", "amount", "price", "score", "mark", "rating", "grade", "gpa", "qty", "quantity", "count", "net", "gross"]
-        
-        def get_importance(h):
-            h_l = str(h).lower().strip()
-            # If the header is EXACTLY one of the keywords, it's the most important
-            if h_l in importance_keywords:
-                return importance_keywords.index(h_l) - 100
-            for i, kw in enumerate(importance_keywords):
-                if kw in h_l:
-                    return i
-            return 999
-            
-        numeric_cols.sort(key=get_importance)
-        is_general = True
-    else:
-        is_general = False
-        numeric_cols = []
-        if explicit_val:
-            numeric_cols.append(explicit_val)
-        
-    ws = wb.create_sheet("Dashboard", 1)  # Put it right after summary
+
+def _is_summary_row(row: dict) -> bool:
+    """A generated TOTAL/AVERAGE row: its only text cell is the label."""
+    texts = [v for v in row.values() if isinstance(v, str) and v.strip()
+             and not re.fullmatch(r"-?[\d,]+(\.\d+)?%?", v.strip())]
+    return len(texts) == 1 and texts[0].strip().upper() in _SUMMARY_LABELS
+
+
+def _without_summary_rows(rows: list) -> list[dict]:
+    """Drop TOTAL/AVERAGE rows appended at the END only, so a data cell that
+    happens to say "Average" (e.g. a Remarks column) never hides a real row."""
+    out = [r for r in rows if isinstance(r, dict)]
+    while out and _is_summary_row(out[-1]):
+        out.pop()
+    return out
+
+
+def _metric_cell_value(v: float, percent: bool) -> float:
+    """Percent metrics are stored as fractions so Excel's % format reads right."""
+    if percent and abs(v) > 1.0:
+        return v / 100.0
+    return v
+
+
+def _metric_format(percent: bool, values: list[float]) -> str:
+    if percent:
+        return "0.0%"
+    if values and all(float(v).is_integer() for v in values):
+        return "#,##0"
+    return "#,##0.00"
+
+
+def _build_analytics_dashboard(wb: Workbook, plan, theme: dict, design: dict | None = None):
+    """One dashboard for any dataset: KPIs, insights and a ranked table built
+    around the plan's main metric (never a hard-coded revenue/profit layout)."""
+    import math
+    import statistics
+    from app.agents.data_insight import correlation, fmt_number, tokens
+
+    if plan is None or not plan.metric:
+        return
+    metric = plan.metric
+    vals_all = plan.values(metric)
+    pairs = [(lbl, v, i) for i, (lbl, v) in enumerate(zip(plan.row_labels, vals_all)) if not math.isnan(v)]
+    if not pairs:
+        return
+    vals = [v for _, v, _ in pairs]
+    n = len(vals)
+    avg = statistics.fmean(vals)
+    sd = statistics.pstdev(vals) if n > 1 else 0.0
+    top = max(pairs, key=lambda p: p[1])
+    low = min(pairs, key=lambda p: p[1])
+    pct = plan.percent
+    f = lambda v: fmt_number(v, pct)  # noqa: E731
+
+    ws = wb.create_sheet("Dashboard", 1)
     ws.sheet_view.showGridLines = False
-    
     thin = Side(border_style="thin", color=theme["border"])
-    brd  = Border(left=thin, right=thin, top=thin, bottom=thin)
-    
-    ws.column_dimensions['A'].width = 30
-    ws.column_dimensions['B'].width = 25
-    ws.column_dimensions['C'].width = 20
-    ws.column_dimensions['D'].width = 20
-    ws.column_dimensions['E'].width = 20
-    ws.column_dimensions['F'].width = 20
-    
-    ws.merge_cells("A1:F2")
-    title_text = "Executive Dashboard" if is_financial else ("Performance Dashboard" if is_performance else "Data Summary Dashboard")
-    c = ws.cell(1, 1, title_text)
+    brd = Border(left=thin, right=thin, top=thin, bottom=thin)
+    for col, width in zip("ABCDEFGH", (8, 30, 18, 18, 18, 18, 22, 4)):
+        ws.column_dimensions[col].width = width
+
+    # ── Title ────────────────────────────────────────────────────────────────
+    title = (design or {}).get("title") or "Data"
+    ws.merge_cells("A1:G2")
+    c = ws.cell(1, 1, title if "dashboard" in title.lower() else f"{title} — Dashboard")
     c.font = Font(size=20, bold=True, color=theme["title_color"], name="Calibri")
     c.alignment = Alignment(vertical="center", horizontal="center")
-    
-    name_key = next((h for h in headers if any(word in str(h).lower() for word in ["name", "title", "company", "employee", "student", "item", "product"])), headers[0])
+    ws.merge_cells("A3:G3")
+    sub = f"Focus: {metric}  •  {n} records  •  {plan.chart_type} chart"
+    ws.cell(3, 1, sub).font = Font(italic=True, size=10, color=theme["sub_color"])
+    ws.cell(3, 1).alignment = Alignment(horizontal="center")
 
-    if is_financial:
-        _render_financial_dashboard(ws, real_data, headers, headers_lower, theme, brd, name_key)
-    elif is_performance:
-        _render_performance_dashboard(ws, real_data, headers, headers_lower, theme, brd, name_key)
+    # ── KPIs ─────────────────────────────────────────────────────────────────
+    kpis: list[tuple[str, str]] = [("Records", str(n))]
+    if plan.additive:
+        kpis += [(f"Total {metric}", f(sum(vals))), (f"Average {metric}", f(avg))]
     else:
-        _render_general_dashboard(ws, real_data, headers, numeric_cols, theme, brd, name_key)
+        kpis += [(f"Average {metric}", f(avg)), (f"{metric} range", f"{f(low[1])} – {f(top[1])}")]
+    kpis += [(f"Highest {metric}", f"{f(top[1])}  ({top[0]})"),
+             (f"Lowest {metric}", f"{f(low[1])}  ({low[0]})")]
 
-def _render_financial_dashboard(ws, real_data, headers, headers_lower, theme, brd, name_key):
-    rev_key = next((h for h in headers if "revenue" in str(h).lower() or "sales" in str(h).lower() or "salary" in str(h).lower() or "budget" in str(h).lower() or "fee" in str(h).lower()), None)
-    prof_key = next((h for h in headers if "profit" in str(h).lower() and "margin" not in str(h).lower()), None)
-
-    # Safety net: "is_financial" is detected from a broader keyword set
-    # (revenue/profit/sales/margin/cost) than what this function actually
-    # needs (revenue/sales OR profit specifically). If neither resolves —
-    # e.g. the only match was "cost" or "margin" alone — building this P&L
-    # table would silently produce an all-zero, meaningless dashboard.
-    # Fall back to the generic numeric dashboard instead.
-    if not rev_key and not prof_key:
-        _id_like_words  = {"id", "no", "ref", "code", "num", "number", "reference"}
-        _id_like_substr = ("serial", "uuid", "zipcode", "phone")
-        numeric_cols = []
-        for h in headers:
-            if h == name_key:
-                continue
-            h_lower = str(h).strip().lower()
-            words = re.split(r"[^a-z0-9]+", h_lower)
-            if any(w in _id_like_words for w in words if w) or any(s in h_lower for s in _id_like_substr):
-                continue
-            for row in real_data[:5]:
-                val = row.get(h)
-                if isinstance(val, (int, float)):
-                    numeric_cols.append(h)
-                    break
-        if numeric_cols:
-            _render_general_dashboard(ws, real_data, headers, numeric_cols, theme, brd, name_key)
-            return
-        # No usable numeric column at all — nothing meaningful to show.
-        ws.cell(4, 1, "No numeric columns found to analyze.").font = Font(italic=True, color=theme["sub_color"])
-        return
-    
-    total_rev = 0
-    total_prof = 0
-    performers = []
+    profit_col = next((s for s in plan.secondary
+                       if {"profit", "net", "income"} & set(tokens(s))), None)
     losses = 0
-    
-    for row in real_data:
-        name = str(row.get(name_key, "Unknown"))
-        rev = _safe_float(row.get(rev_key, 0)) if rev_key else 0
-        prof = _safe_float(row.get(prof_key, 0)) if prof_key else 0
-        
-        total_rev += rev
-        total_prof += prof
-        
-        if prof < 0: losses += 1
-        performers.append({"name": name, "rev": rev, "prof": prof})
-        
-    avg_margin = (total_prof / total_rev) if total_rev else 0
-    
-    performers.sort(key=lambda x: x["prof"] if prof_key else x["rev"], reverse=True)
-    
-    top_perf = performers[0]["name"] if performers else "N/A"
-    bot_perf = performers[-1]["name"] if performers else "N/A"
-    
-    kpis = []
-    if rev_key: kpis.append(("Total Revenue", f"${total_rev:,.2f}"))
-    if prof_key: kpis.append(("Net Profit", f"${total_prof:,.2f}"))
-    if rev_key and prof_key: kpis.append(("Avg Margin %", f"{avg_margin*100:.1f}%"))
-    kpis.append(("Top Performer", top_perf))
-    kpis.append(("Lowest Performer", bot_perf))
-    
-    r = _render_kpi_section(ws, kpis, 4, theme, brd)
-    
-    insights = []
-    total_entities = len(performers)
-    if losses > 0:
-        insights.append(f"⚠️ {losses} of {total_entities} entities operating at a loss.")
-    else:
-        insights.append(f"✅ All {total_entities} entities are profitable.")
-        
-    if avg_margin >= 0.15:
-        insights.append(f"📈 Healthy margin of {avg_margin*100:.1f}% overall.")
-    elif avg_margin > 0:
-        insights.append(f"📊 Moderate margin of {avg_margin*100:.1f}% overall.")
-    else:
-        insights.append(f"📉 Negative or zero margin overall.")
-        
-    r = _render_insights_section(ws, insights, "Business Insights", r, theme)
-    
-    table_headers = ["Entity Name", "Revenue", "Profit", "Margin %", "Performance Rating"]
-    r = _render_table_header(ws, table_headers, r, theme, brd)
-    
-    red_font = Font(color="9C0006")
-    red_fill = PatternFill("solid", fgColor="FFC7CE")
-    
-    for p in performers:
-        margin = p["prof"] / p["rev"] if p["rev"] else 0
-        if margin >= 0.15: rating = "🟢 Strong"
-        elif margin > 0: rating = "🟡 Moderate"
-        else: rating = "🔴 Loss"
-            
-        cells = [
-            ws.cell(r, 1, p["name"]),
-            ws.cell(r, 2, p["rev"]),
-            ws.cell(r, 3, p["prof"]),
-            ws.cell(r, 4, margin),
-            ws.cell(r, 5, rating)
-        ]
-        
-        cells[1].number_format = "#,##0.00"
-        cells[2].number_format = "#,##0.00"
-        cells[3].number_format = "0.00%"
-        
-        for c in cells:
-            c.border = brd
-            c.alignment = Alignment(horizontal="center" if c.column > 1 else "left")
-            if p["prof"] < 0:
-                c.font = red_font
-                c.fill = red_fill
-            else:
-                if r % 2 == 0: c.fill = PatternFill("solid", fgColor=theme["alt_row"])
-        r += 1
+    if plan.domain == "finance" and profit_col and profit_col != metric:
+        pv = [v for v in plan.values(profit_col) if not math.isnan(v)]
+        losses = sum(1 for v in pv if v < 0)
+        kpis.append((f"Total {profit_col}", fmt_number(sum(pv))))
+        if plan.additive and sum(vals):
+            kpis.append(("Margin", f"{sum(pv) / sum(vals) * 100:.1f}%"))
+    for sec in plan.secondary[:2]:
+        if len(kpis) >= 6:
+            break
+        sv = [v for v in plan.values(sec) if not math.isnan(v)]
+        if sv and sec != profit_col:
+            info = plan.columns[sec]
+            kpis.append((f"Average {sec}", fmt_number(statistics.fmean(sv), info.kind == "percent")))
 
-def _render_performance_dashboard(ws, real_data, headers, headers_lower, theme, brd, name_key):
-    score_key = next((h for h in headers if "score" in str(h).lower() or "mark" in str(h).lower()), None)
-    if not score_key:
-        score_key = next((h for h in headers if "rating" in str(h).lower() or "gpa" in str(h).lower()), None)
-    
-    scores = []
-    performers = []
-    
-    for row in real_data:
-        name = str(row.get(name_key, "Unknown"))
-        score = _safe_float(row.get(score_key, 0)) if score_key else 0
-        
-        scores.append(score)
-        performers.append({"name": name, "score": score})
-        
-    avg_score = sum(scores)/len(scores) if scores else 0
-    max_score = max(scores) if scores else 0
-    min_score = min(scores) if scores else 0
-    
-    performers.sort(key=lambda x: x["score"], reverse=True)
-    
-    top_perf = performers[0]["name"] if performers else "N/A"
-    bot_perf = performers[-1]["name"] if performers else "N/A"
-    
-    kpis = [
-        ("Avg Score", f"{avg_score:.1f}"),
-        ("Highest Score", f"{max_score:g}"),
-        ("Lowest Score", f"{min_score:g}"),
-        ("Top Performer", top_perf),
-        ("Lowest Performer", bot_perf),
-    ]
-    
-    r = _render_kpi_section(ws, kpis, 4, theme, brd)
-    
-    insights = []
-    total = len(performers)
-    above_avg = sum(1 for p in performers if p["score"] > avg_score)
-    insights.append(f"📊 Class / Group Average is {avg_score:.1f}.")
-    insights.append(f"⭐ {above_avg} out of {total} scored above average.")
-    
-    r = _render_insights_section(ws, insights, "Performance Insights", r, theme)
-    
-    table_headers = ["Entity Name", "Score", "Status"]
-    r = _render_table_header(ws, table_headers, r, theme, brd)
-    
-    red_font = Font(color="9C0006")
-    red_fill = PatternFill("solid", fgColor="FFC7CE")
-    
-    for p in performers:
-        score = p["score"]
-        if score >= avg_score * 1.1: status = "🟢 Excellent"
-        elif score >= avg_score * 0.9: status = "🟡 Good"
-        else: status = "🔴 Needs Improvement"
-            
-        cells = [
-            ws.cell(r, 1, p["name"]),
-            ws.cell(r, 2, score),
-            ws.cell(r, 3, status)
-        ]
-        
-        cells[1].number_format = "General"
-        
-        for c in cells:
-            c.border = brd
-            c.alignment = Alignment(horizontal="center" if c.column > 1 else "left")
-            if "Needs Improvement" in status:
-                c.font = red_font
-                c.fill = red_fill
-            else:
-                if r % 2 == 0: c.fill = PatternFill("solid", fgColor=theme["alt_row"])
-        r += 1
+    r = _render_kpi_section(ws, kpis[:6], 5, theme, brd)
 
-def _render_general_dashboard(ws, real_data, headers, numeric_cols, theme, brd, name_key):
-    metric_key = numeric_cols[0]
-    
-    vals = []
-    items = []
-    
-    for row in real_data:
-        name = str(row.get(name_key, "Unknown"))
-        val = _safe_float(row.get(metric_key, 0))
-        
-        vals.append(val)
-        items.append({"name": name, "val": val})
-        
-    total_val = sum(vals)
-    avg_val = total_val / len(vals) if vals else 0
-    max_val = max(vals) if vals else 0
-    
-    items.sort(key=lambda x: x["val"], reverse=True)
-    
-    top_item = items[0]["name"] if items else "N/A"
-    
-    kpis = [
-        ("Total Entities", f"{len(items)}"),
-        (f"Total {metric_key}", f"{total_val:g}"),
-        (f"Avg {metric_key}", f"{avg_val:.1f}"),
-        (f"Highest {metric_key}", top_item),
+    # ── Insights ─────────────────────────────────────────────────────────────
+    insights = [
+        f"• {top[0]} has the highest {metric} ({f(top[1])}); {low[0]} has the lowest ({f(low[1])}).",
+        f"• Average {metric} is {f(avg)}; {sum(1 for v in vals if v > avg)} of {n} records are above it.",
     ]
-    
-    r = _render_kpi_section(ws, kpis, 4, theme, brd)
-    
-    insights = []
-    insights.append(f"📊 Dataset contains {len(items)} records.")
-    insights.append(f"📈 Total {metric_key} is {total_val:g} with an average of {avg_val:.1f}.")
-    
-    r = _render_insights_section(ws, insights, "Data Insights", r, theme)
-    
-    table_headers = ["Entity Name", metric_key]
-    r = _render_table_header(ws, table_headers, r, theme, brd)
-    
-    for p in items:
-        cells = [
-            ws.cell(r, 1, p["name"]),
-            ws.cell(r, 2, p["val"])
-        ]
-        
-        cells[1].number_format = "General"
-        
-        for c in cells:
-            c.border = brd
-            c.alignment = Alignment(horizontal="center" if c.column > 1 else "left")
-            if r % 2 == 0: c.fill = PatternFill("solid", fgColor=theme["alt_row"])
+    # Trend over time: only within one entity (never across different cities/items).
+    if plan.time_cols:
+        series: dict[str, list[tuple[str, float]]] = {}
+        label_vals = plan.columns[plan.label_col].values if plan.label_col else None
+        for lbl, v, i in pairs:
+            key = str(label_vals[i] or "").strip() if label_vals else ""
+            when = lbl[len(key):].strip() if key and lbl.startswith(key) else lbl
+            series.setdefault(key, []).append((when or lbl, v))
+        name, seq = max(series.items(), key=lambda kv: len(kv[1]))
+        if len(seq) >= 3:
+            first, last = seq[0], seq[-1]
+            peak = max(seq, key=lambda p: p[1])
+            who = f"For {name}, " if name and len(series) > 1 else ""
+            moved = "rose" if last[1] > first[1] else ("fell" if last[1] < first[1] else "ended level")
+            text = f"• {who}{metric} {moved} from {f(first[1])} ({first[0]}) to {f(last[1])} ({last[0]})"
+            if peak not in (first, last):
+                text += f", peaking at {f(peak[1])} ({peak[0]})"
+            insights.append(text + ".")
+    mt = set(tokens(metric))
+    if plan.domain == "academic" and not pct:
+        if top[1] <= 4.0 and mt & {"cgpa", "gpa", "sgpa"}:
+            good = sum(1 for v in vals if v >= 3.0)
+            weak = sum(1 for v in vals if v < 2.0)
+            insights.append(f"• {good} of {n} have {metric} ≥ 3.0; {weak} are below 2.0.")
+        elif top[1] <= 100:
+            passed = sum(1 for v in vals if v >= 50)
+            insights.append(f"• {passed} of {n} scored 50 or above.")
+    if losses:
+        insights.append(f"• {losses} record(s) show a loss in {profit_col}.")
+    best_corr = None
+    for sec in plan.secondary:
+        rho = correlation(vals_all, plan.values(sec))
+        if rho is not None and abs(rho) >= 0.6 and (best_corr is None or abs(rho) > abs(best_corr[1])):
+            best_corr = (sec, rho)
+    if best_corr:
+        direction = "higher" if best_corr[1] > 0 else "lower"
+        insights.append(f"• Higher {metric} tends to come with {direction} {best_corr[0]} "
+                        f"(correlation {best_corr[1]:.2f}).")
+    if plan.label_col:
+        counts: dict[str, int] = {}
+        for i in range(len(plan.row_labels)):
+            key = str((plan.columns[plan.label_col].values[i]) or "").strip()
+            counts[key] = counts.get(key, 0) + 1
+        repeated = max(counts.items(), key=lambda kv: kv[1]) if counts else None
+        if repeated and repeated[1] > 1 and len(counts) > 1:
+            rv = [v for (lbl, v, i) in pairs
+                  if str(plan.columns[plan.label_col].values[i] or "").strip() == repeated[0]]
+            if rv:
+                insights.append(f"• {repeated[0]} has the most records ({repeated[1]}), "
+                                f"with an average {metric} of {f(statistics.fmean(rv))}.")
+
+    r = _render_insights_section(ws, insights, "Key Insights", r, theme)
+
+    # ── Ranked table ─────────────────────────────────────────────────────────
+    secs = [s for s in plan.secondary if s != metric][:3]
+    headers = ["Rank", plan.x_title if plan.label_col or plan.time_cols else "Record", metric, *secs, "Status"]
+    r = _render_table_header(ws, headers, r, theme, brd)
+    green_fill = PatternFill("solid", fgColor="E2F0D9")
+    red_fill = PatternFill("solid", fgColor="FBE2E2")
+    metric_fmt = _metric_format(pct, vals)
+
+    def status(v: float, row_i: int) -> tuple[str, str]:
+        if losses and profit_col:
+            pv = plan.values(profit_col)[row_i]
+            if not math.isnan(pv) and pv < 0:
+                return "▼ Loss", "low"
+        if plan.domain == "academic":
+            if v >= avg + 0.5 * sd:
+                return "▲ Excellent", "high"
+            if v >= avg - 0.5 * sd:
+                return "● Good", ""
+            return "▼ Needs attention", "low"
+        if v >= avg + 0.5 * sd and sd:
+            return "▲ Above average", "high"
+        if v <= avg - 0.5 * sd and sd:
+            return "▼ Below average", "low"
+        return "● Near average", ""
+
+    for rank, (lbl, v, row_i) in enumerate(sorted(pairs, key=lambda p: p[1], reverse=True), 1):
+        text, level = status(v, row_i)
+        values = [rank, lbl, _metric_cell_value(v, pct)]
+        for s in secs:
+            sv = plan.values(s)[row_i]
+            values.append(None if math.isnan(sv) else _metric_cell_value(sv, plan.columns[s].kind == "percent"))
+        values.append(text)
+        for ci, val in enumerate(values, 1):
+            cell = ws.cell(r, ci, val)
+            cell.border = brd
+            cell.alignment = Alignment(horizontal="left" if ci == 2 else "center")
+            if ci == 3:
+                cell.number_format = metric_fmt
+            elif 3 < ci < len(values):
+                s = secs[ci - 4]
+                svals = [x for x in plan.values(s) if not math.isnan(x)]
+                cell.number_format = _metric_format(plan.columns[s].kind == "percent", svals)
+            if level == "high":
+                cell.fill = green_fill
+            elif level == "low":
+                cell.fill = red_fill
+            elif r % 2 == 0:
+                cell.fill = PatternFill("solid", fgColor=theme["alt_row"])
         r += 1
+    ws.freeze_panes = "A5"
+
+
+def _build_plan_chart_sheet(wb: Workbook, plan, theme: dict):
+    """Chart built from a small data table on the Charts sheet, so labels are
+    exactly the plan's labels (entity names, or name + date/time)."""
+    from openpyxl.chart.label import DataLabelList
+
+    if plan is None or not plan.points:
+        return
+    cws = wb.create_sheet("Charts")
+    cws.sheet_view.showGridLines = False
+    data_col = 16  # column P: chart data table
+    cws.cell(1, data_col, plan.x_title).font = Font(bold=True)
+    cws.cell(1, data_col + 1, plan.metric).font = Font(bold=True)
+    vals = [v for _, v in plan.points]
+    fmt = _metric_format(plan.percent, vals)
+    for i, (lbl, v) in enumerate(plan.points, start=2):
+        cws.cell(i, data_col, lbl)
+        cell = cws.cell(i, data_col + 1, _metric_cell_value(v, plan.percent))
+        cell.number_format = fmt
+    cws.column_dimensions[get_column_letter(data_col)].width = 28
+    cws.column_dimensions[get_column_letter(data_col + 1)].width = 14
+    last = len(plan.points) + 1
+
+    data = Reference(cws, min_col=data_col + 1, min_row=1, max_row=last)
+    cats = Reference(cws, min_col=data_col, min_row=2, max_row=last)
+    color = theme.get("accent") or theme.get("header_bg") or "1F4E79"
+
+    if plan.chart_type == "pie":
+        chart = PieChart()
+        chart.add_data(data, titles_from_data=True)
+        chart.set_categories(cats)
+        chart.dataLabels = DataLabelList()
+        chart.dataLabels.showPercent = True
+        chart.dataLabels.showCatName = False
+    else:
+        chart = LineChart() if plan.chart_type == "line" else BarChart()
+        if plan.chart_type == "bar":
+            chart.type = "col"
+            chart.varyColors = False
+            chart.gapWidth = 60
+        chart.add_data(data, titles_from_data=True)
+        chart.set_categories(cats)
+        series = chart.series[0]
+        if plan.chart_type == "line":
+            series.graphicalProperties.line.solidFill = color
+            series.graphicalProperties.line.width = 28000
+            series.marker.symbol = "circle"
+            series.marker.size = 6
+            series.marker.graphicalProperties.solidFill = color
+            series.smooth = False
+        else:
+            series.graphicalProperties.solidFill = color
+            series.graphicalProperties.line.solidFill = color
+        chart.legend = None
+        chart.y_axis.title = plan.metric
+        chart.x_axis.title = plan.x_title
+        chart.x_axis.delete = False
+        chart.y_axis.delete = False
+        if plan.percent:
+            chart.y_axis.numFmt = "0%"
+        if len(plan.points) <= 15 and plan.chart_type == "bar":
+            chart.dataLabels = DataLabelList()
+            chart.dataLabels.showVal = True
+
+    chart.title = plan.chart_title
+    chart.width = 26
+    chart.height = 14
+    cws.add_chart(chart, "A1")
+    note = cws.cell(30, 1, f"Why this chart: {plan.reason.replace('**', '')}")
+    note.font = Font(italic=True, size=10, color=theme.get("sub_color", "555555"))
+    logger.info("[Chart] %s chart of %s (%d points)", plan.chart_type, plan.metric, len(plan.points))
+
 
 def _render_kpi_section(ws, kpis, start_row, theme, brd):
     r = start_row
-    ws.merge_cells(f"A{r}:F{r}")
+    ws.merge_cells(f"A{r}:G{r}")
     ws.cell(r, 1, "Key Performance Indicators").font = Font(bold=True, size=14, color=theme["title_color"])
     r += 1
-    
+    slots = [(1, 2), (3, 4), (5, 7)]  # column spans for three cards per row
     for i, (label, val) in enumerate(kpis):
-        col = (i % 3) * 2 + 1
+        c1, c2 = slots[i % 3]
         row_idx = r + (i // 3) * 3
-        
-        ws.merge_cells(start_row=row_idx, start_column=col, end_row=row_idx, end_column=col+1)
-        ws.cell(row_idx, col, label).font = Font(bold=True, color=theme["sub_color"])
-        ws.cell(row_idx, col).fill = PatternFill("solid", fgColor="F0F4F8")
-        ws.cell(row_idx, col).alignment = Alignment(horizontal="center")
-        ws.cell(row_idx, col).border = brd
-        
-        ws.merge_cells(start_row=row_idx+1, start_column=col, end_row=row_idx+1, end_column=col+1)
-        ws.cell(row_idx+1, col, val).font = Font(bold=True, size=14, color=theme["accent"])
-        ws.cell(row_idx+1, col).alignment = Alignment(horizontal="center")
-        ws.cell(row_idx+1, col).border = brd
-        
-    r += ((len(kpis)-1)//3 + 1) * 3 + 2
+        ws.merge_cells(start_row=row_idx, start_column=c1, end_row=row_idx, end_column=c2)
+        head = ws.cell(row_idx, c1, label)
+        head.font = Font(bold=True, color=theme["sub_color"])
+        head.fill = PatternFill("solid", fgColor="F0F4F8")
+        head.alignment = Alignment(horizontal="center")
+        ws.merge_cells(start_row=row_idx + 1, start_column=c1, end_row=row_idx + 1, end_column=c2)
+        value = ws.cell(row_idx + 1, c1, val)
+        value.font = Font(bold=True, size=13, color=theme["accent"])
+        value.alignment = Alignment(horizontal="center", shrink_to_fit=True)
+        for col in range(c1, c2 + 1):
+            ws.cell(row_idx, col).border = brd
+            ws.cell(row_idx + 1, col).border = brd
+    r += ((len(kpis) - 1) // 3 + 1) * 3 + 1
     return r
+
 
 def _render_insights_section(ws, insights, title, r, theme):
-    ws.merge_cells(f"A{r}:F{r}")
+    ws.merge_cells(f"A{r}:G{r}")
     ws.cell(r, 1, title).font = Font(bold=True, size=14, color=theme["title_color"])
     r += 1
-    
     for text in insights:
-        ws.merge_cells(f"A{r}:F{r}")
-        ws.cell(r, 1, text).font = Font(italic=True, size=12)
+        ws.merge_cells(f"A{r}:G{r}")
+        ws.cell(r, 1, text).font = Font(size=11)
         r += 1
-        
-    r += 2
-    return r
+    return r + 1
+
 
 def _render_table_header(ws, headers, r, theme, brd):
-    ws.merge_cells(f"A{r}:F{r}")
-    ws.cell(r, 1, "Detailed Analysis").font = Font(bold=True, size=14, color=theme["title_color"])
+    ws.merge_cells(f"A{r}:G{r}")
+    ws.cell(r, 1, "Detailed Ranking").font = Font(bold=True, size=14, color=theme["title_color"])
     r += 1
-    
     for i, th in enumerate(headers, 1):
         c = ws.cell(r, i, th)
-        c.font = Font(bold=True, color="FFFFFF")
+        c.font = Font(bold=True, color=theme.get("header_fg", "FFFFFF"))
         c.fill = PatternFill("solid", fgColor=theme["header_bg"])
-        c.alignment = Alignment(horizontal="center")
+        c.alignment = Alignment(horizontal="center", wrap_text=True)
         c.border = brd
-    r += 1
-    return r
+    return r + 1

@@ -406,7 +406,8 @@ class Workbook(BaseModel):
     summary_rows: list[Literal["total", "average"]] = []
     formulas: dict[str, str] = {}  # computed column -> expression, recalculated on edit
     theme_id: Optional[str] = None
-    chart_type: Optional[str] = None
+    chart_type: Optional[str] = None  # bar | line | pie | auto (decided from the data) | None
+    focus_column: Optional[str] = None  # main metric for dashboard + chart (None = decide)
     source: str = ""  # e.g. "upload:sales.pdf", "message", "template"
 
     def table(self) -> tuple[list[str], list[dict]]:
@@ -502,6 +503,8 @@ def _apply_one(wb: Workbook, op: SheetOp) -> str:
             wb.formulas.pop(c, None)
             for r in rows:
                 r.pop(c, None)
+        if wb.focus_column in targets:
+            wb.focus_column = None
         return f"Removed column(s) **{', '.join(targets)}**"
 
     if op.op == "rename_column":
@@ -517,6 +520,8 @@ def _apply_one(wb: Workbook, op: SheetOp) -> str:
                 r[new_name] = r.pop(old)
         if old in wb.formulas:
             wb.formulas[new_name] = wb.formulas.pop(old)
+        if wb.focus_column == old:
+            wb.focus_column = new_name
         for k, expr in wb.formulas.items():
             wb.formulas[k] = expr.replace(f"[{old}]", f"[{new_name}]")
         return f"Renamed **{old}** to **{new_name}**"
@@ -623,10 +628,20 @@ def _apply_one(wb: Workbook, op: SheetOp) -> str:
 
     if op.op == "set_chart":
         ct = (op.chart_type or "").lower().strip()
-        if ct not in ("bar", "line", "pie", "none"):
+        if op.column:
+            col = resolve_column(op.column, wb.columns)
+            if not _numeric_values(wb.rows, col):
+                raise OpError(f"'{col}' has no numbers to chart. Pick a numeric column.")
+            wb.focus_column = col
+            if not ct:
+                ct = wb.chart_type or "auto"
+        if ct not in ("bar", "line", "pie", "auto", "none"):
             raise OpError("Chart type must be bar, line or pie.")
         wb.chart_type = None if ct == "none" else ct
-        return f"Chart set to **{ct}**"
+        what = "chosen automatically" if ct == "auto" else f"**{ct}**"
+        if op.column:
+            return f"Dashboard and chart now focus on **{wb.focus_column}** (chart {what})"
+        return f"Chart set to {what}"
 
     raise OpError(f"Unsupported operation '{op.op}'")  # pragma: no cover
 

@@ -40,7 +40,7 @@ import {
   type ClarifyOption,
   type SheetData,
 } from "@/lib/sheet-agent";
-import { LogOut, User as UserIcon, Menu } from "lucide-react";
+import { LogOut, User as UserIcon, Menu, X, Table2 } from "lucide-react";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -96,6 +96,9 @@ function SheetAgentPage() {
   const [activeFileId, setActiveFileId] = useState<string | undefined>();
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
+  // Sheet/chart preview panel: shown beside the chat on desktop, as a
+  // full-screen view on mobile (opened from the header button).
+  const [previewOpen, setPreviewOpen] = useState(false);
 
   // Sidebar: open by default on desktop, closed on mobile
   const [sidebarOpen, setSidebarOpen] = useState(() =>
@@ -114,6 +117,7 @@ function SheetAgentPage() {
     setMessages([]);
     setSheet(null);
     setCharts([]);
+    setPreviewOpen(false);
     setFiles([]);
     setActiveFileId(undefined);
     setProgress(null);
@@ -167,6 +171,7 @@ function SheetAgentPage() {
       const { sheet: restored, charts: restoredCharts } = previewFrom(session);
       setSheet(restored);
       setCharts(restoredCharts);
+      setPreviewOpen(window.innerWidth >= 1024);
       setupWs(chatId);
     } catch {
       toast.error("Could not load that conversation.");
@@ -243,6 +248,9 @@ function SheetAgentPage() {
       const { sheet: next, charts: nextCharts } = previewFrom(res.action);
       setSheet(next);
       setCharts(nextCharts);
+      // New sheet: show it beside the chat on desktop; on mobile keep the chat
+      // in view (the header "Sheet" button opens it).
+      setPreviewOpen(window.innerWidth >= 1024);
     }
     refreshChatHistory();
   }
@@ -322,6 +330,7 @@ function SheetAgentPage() {
   };
 
   const hasArtifacts = useMemo(() => sheet !== null || charts.length > 0, [sheet, charts]);
+  const showPreview = hasArtifacts && previewOpen;
 
   // ── Render gates ─────────────────────────────────────────────────────────
   if (authChecking) {
@@ -371,6 +380,16 @@ function SheetAgentPage() {
         </div>
 
         <div className="flex items-center gap-1 sm:gap-3">
+          {hasArtifacts && !previewOpen && (
+            <button
+              onClick={() => setPreviewOpen(true)}
+              title="Show sheet preview"
+              className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition-colors sm:px-2.5"
+            >
+              <Table2 className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Show sheet</span>
+            </button>
+          )}
           <div className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:flex">
             <UserIcon className="h-3.5 w-3.5" />
             <span className="hidden md:inline">{user.email}</span>
@@ -407,7 +426,7 @@ function SheetAgentPage() {
           className={cn(
             "flex min-w-0 flex-1 flex-col",
             // On desktop with artifacts: fixed width chat + artifact panel
-            hasArtifacts && "lg:max-w-[480px]",
+            showPreview && "lg:max-w-[480px]",
           )}
         >
           <ChatPanel
@@ -427,9 +446,23 @@ function SheetAgentPage() {
           />
         </section>
 
-        {/* Artifacts panel — only shows on ≥1024px when there's content */}
-        {hasArtifacts && (
-          <section className="hidden flex-1 overflow-y-auto bg-muted/20 p-4 lg:block lg:p-6">
+        {/* Preview panel — beside the chat on ≥1024px, full screen on mobile */}
+        {showPreview && (
+          <section
+            aria-label="Sheet preview"
+            className="fixed inset-0 z-40 overflow-y-auto bg-background p-4 lg:static lg:z-auto lg:flex-1 lg:bg-muted/20 lg:p-6"
+          >
+            <div className="sticky top-0 z-10 -mx-4 -mt-4 mb-4 flex items-center justify-between border-b border-border bg-background/95 px-4 py-2 backdrop-blur lg:-mx-6 lg:-mt-6 lg:px-6">
+              <span className="text-sm font-semibold text-foreground">Sheet preview</span>
+              <button
+                onClick={() => setPreviewOpen(false)}
+                title="Close preview"
+                aria-label="Close preview"
+                className="rounded-lg p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
             <div className="mx-auto max-w-5xl space-y-6">
               {sheet && <SheetView sheet={sheet} />}
               {charts.map((c) => (

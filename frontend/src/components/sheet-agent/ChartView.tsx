@@ -19,6 +19,19 @@ import type { ChartData } from "@/lib/sheet-agent";
 
 const COLORS = ["#6366f1", "#ec4899", "#06b6d4", "#f59e0b", "#10b981", "#8b5cf6"];
 
+// Long labels (e.g. "Karachi 2026-12-04 15:00") are tilted and thinned out.
+function xAxisProps(xKey: string, count: number) {
+  const tilt = count > 6;
+  return {
+    dataKey: xKey,
+    fontSize: 11,
+    interval: count > 16 ? ("preserveStartEnd" as const) : 0,
+    angle: tilt ? -35 : 0,
+    textAnchor: tilt ? ("end" as const) : ("middle" as const),
+    height: tilt ? 80 : 30,
+  };
+}
+
 export function ChartView({ chart }: { chart: ChartData }) {
   const { type, data, xKey, yKeys, title } = chart;
   return (
@@ -29,7 +42,7 @@ export function ChartView({ chart }: { chart: ChartData }) {
           {type === "bar" ? (
             <BarChart data={data}>
               <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-              <XAxis dataKey={xKey} fontSize={12} />
+              <XAxis {...xAxisProps(xKey, data.length)} />
               <YAxis fontSize={12} />
               <Tooltip />
               <Legend />
@@ -40,7 +53,7 @@ export function ChartView({ chart }: { chart: ChartData }) {
           ) : type === "line" ? (
             <LineChart data={data}>
               <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-              <XAxis dataKey={xKey} fontSize={12} />
+              <XAxis {...xAxisProps(xKey, data.length)} />
               <YAxis fontSize={12} />
               <Tooltip />
               <Legend />
@@ -51,7 +64,7 @@ export function ChartView({ chart }: { chart: ChartData }) {
           ) : type === "area" ? (
             <AreaChart data={data}>
               <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-              <XAxis dataKey={xKey} fontSize={12} />
+              <XAxis {...xAxisProps(xKey, data.length)} />
               <YAxis fontSize={12} />
               <Tooltip />
               <Legend />

@@ -76,12 +76,13 @@ HITL_THEMES = [
     {"id": "dark",   "label": "Midnight Dark", "header": "#212121", "header_font": "#F5F5F5", "row_alt": "#424242", "row_base": "#303030", "icon": "🌙"},
 ]
 HITL_GRAPHS = [
+    {"id": "auto", "label": "Smart Choice", "icon": "✨", "desc": "Let SheetAgent pick the best chart for your data"},
     {"id": "bar",  "label": "Bar Chart",  "icon": "📊", "desc": "Compare values side by side"},
     {"id": "pie",  "label": "Pie Chart",  "icon": "🥧", "desc": "Show proportions & percentages"},
     {"id": "line", "label": "Line Graph", "icon": "📈", "desc": "Track trends over time"},
 ]
 DEFAULT_THEME = "blue"
-DEFAULT_CHART = "bar"
+DEFAULT_CHART = "auto"  # data_insight picks line / bar / pie from the data
 
 
 def _theme(theme_id: Optional[str]) -> dict:
@@ -160,6 +161,13 @@ async def handle_message(
 
 
 async def _dispatch(msg: str, decision: RouterDecision, state: ChatState, inline: bool) -> ChatResponse:
+    # "chart/dashboard according to <column>" about the current sheet is an edit,
+    # even if the model read it as a question.
+    if decision.action in ("edit", "answer", "ask_clarification") and state.workbook is not None:
+        before = len(decision.operations)
+        _add_focus_op(msg, decision, state.workbook)
+        if decision.action != "edit" and len(decision.operations) > before:
+            decision.action = "edit"
     if decision.action in ("create", "extract"):
         return await _create_or_extract(msg, decision, state, inline)
     if decision.action == "edit":
@@ -187,9 +195,60 @@ def _file_info(state: ChatState) -> Optional[dict]:
 # ═══════════════════════════════════════════════════════════════════════════
 
 def _style_choice(decision: RouterDecision, state: ChatState) -> tuple[Optional[str], Optional[str]]:
+    # The theme carries over between sheets; the chart type does not, because the
+    # best chart depends on each dataset (a chart the user names still wins).
     theme = decision.theme or state.preferences.get("theme_id")
-    chart = decision.chart_type or state.preferences.get("chart_type")
-    return theme, chart
+    return theme, decision.chart_type
+
+
+def _remember_style(state: ChatState, theme_id: Optional[str], chart_type: Optional[str]) -> None:
+    if theme_id:
+        state.preferences["theme_id"] = theme_id
+    if chart_type and chart_type != "auto":
+        state.preferences["chart_type"] = chart_type
+
+
+def _pick_focus(msg: str, decision: RouterDecision, task: Optional[dict],
+                columns: list[str], rows: list[dict]) -> Optional[str]:
+    """The numeric column the user asked the dashboard/chart to be about, if any.
+    AI suggestions count only when the user's own words refer to that column,
+    so a model guess (or a pasted CSV header) never overrides the smart choice."""
+    from app.agents.data_insight import mentions_column, resolve_mentioned_column
+    from app.agents.sheet_ops import _numeric_values, resolve_column
+
+    numeric = [c for c in columns if _numeric_values(rows, c)]
+
+    def match(name: Optional[str]) -> Optional[str]:
+        if not name or not str(name).strip():
+            return None
+        try:
+            col = resolve_column(str(name), numeric)
+        except OpError:
+            return None
+        return col if mentions_column(msg, col) else None
+
+    return (match(decision.focus_column) or resolve_mentioned_column(msg, numeric)
+            or match((task or {}).get("chart_value_column")))
+
+
+_CHART_WORDS = re.compile(r"\b(chart|graph|dashboard|plot|visuali[sz]e|according to|based on|focus)\b", re.I)
+
+
+def _add_focus_op(msg: str, decision: RouterDecision, wb: Optional[Workbook]) -> None:
+    """'make the dashboard according to CGPA' on an existing sheet -> focus op."""
+    if wb is None or not _CHART_WORDS.search(msg):
+        return
+    if any(o.op == "set_chart" and o.column for o in decision.operations):
+        return
+    col = _pick_focus(msg, decision, None, wb.columns, wb.rows)
+    if not col:
+        return
+    existing = next((o for o in decision.operations if o.op == "set_chart"), None)
+    if existing:
+        existing.column = col
+    else:
+        decision.operations.append(SheetOp(op="set_chart", chart_type=decision.chart_type or "auto",
+                                           column=col))
 
 
 async def _create_or_extract(
@@ -208,7 +267,7 @@ async def _create_or_extract(
 
     theme_id = theme_id or DEFAULT_THEME
     chart_type = chart_type or DEFAULT_CHART
-    state.preferences.update(theme_id=theme_id, chart_type=chart_type)
+    _remember_style(state, theme_id, chart_type)
 
     from app.services.ws_manager import ws_manager
     sid = state.session_id
@@ -252,7 +311,8 @@ async def _create_or_extract(
             conversation_history=history)
         wb = Workbook(title=decision.title or task.get("workbook_title") or "Workbook",
                       sheet_name=_sheet_name(task), columns=columns, rows=rows,
-                      theme_id=theme_id, chart_type=chart_type, source=source)
+                      theme_id=theme_id, chart_type=chart_type, source=source,
+                      focus_column=_pick_focus(msg, decision, task, columns, rows))
     else:
         # 3. Template from a description
         await ws_manager.send_log(sid, "SheetAgent", "Designing a new workbook...")
@@ -411,10 +471,7 @@ async def _edit(decision: RouterDecision, state: ChatState) -> ChatResponse:
         return ChatResponse(f"⚠️ I couldn't apply that change: {e}\n\nNothing was modified.", Intent.EDIT)
 
     state.workbook = new_wb
-    if new_wb.theme_id:
-        state.preferences["theme_id"] = new_wb.theme_id
-    if new_wb.chart_type:
-        state.preferences["chart_type"] = new_wb.chart_type
+    _remember_style(state, new_wb.theme_id, new_wb.chart_type)
     state.log_ops(notes)
     return await _render(state, headline=f"✏️ Updated **{new_wb.title}**", notes=notes)
 
@@ -460,7 +517,7 @@ async def _render(state: ChatState, *, headline: str, notes: list[str]) -> ChatR
     output = await generate_excel(
         design=design, session_id=state.session_id, real_data=export_rows or None,
         theme=_theme(wb.theme_id), graph_type=wb.chart_type,
-        output_dir=user_excel_dir(state.user_id),
+        output_dir=user_excel_dir(state.user_id), focus_column=wb.focus_column,
     )
     state.last_excel = {"filename": output.name, "title": wb.title}
 
@@ -469,6 +526,9 @@ async def _render(state: ChatState, *, headline: str, notes: list[str]) -> ChatR
         lines += [f"• {n}" for n in notes] + [""]
     lines.append(f"📋 **{wb.sheet_name}**: {len(wb.rows)} rows × {len(wb.columns)} columns — "
                  + ", ".join(wb.columns[:8]) + (f" +{len(wb.columns) - 8} more" if len(wb.columns) > 8 else ""))
+    plan = _plan(wb)
+    if plan is not None and plan.metric and wb.source != "template":
+        lines.append(f"📊 Dashboard focus: {plan.reason}.")
     if wb.source == "template":
         lines.append("_Sample rows were added so you can see the layout — tell me your real data "
                      "or ask me to change anything._")
@@ -503,26 +563,29 @@ def workbook_preview(wb: Optional[Workbook], max_rows: int = 100) -> dict:
     return preview
 
 
+def _plan(wb: Optional[Workbook]):
+    """How the data should be summarised and charted (see data_insight)."""
+    if wb is None or not wb.rows:
+        return None
+    from app.agents.data_insight import build_plan
+    forced = wb.chart_type if wb.chart_type in ("bar", "line", "pie") else None
+    try:
+        return build_plan(wb.rows, wb.columns, focus=wb.focus_column, chart_type=forced)
+    except Exception:  # never let a preview break a reply
+        logger.exception("Could not build data plan")
+        return None
+
+
 def _chart_preview(wb: Workbook) -> Optional[dict]:
-    if not wb.chart_type or not wb.rows:
+    if not wb.chart_type:
         return None
-    from app.agents.sheet_ops import _looks_like_id, _numeric_values
-    numeric = [c for c in wb.columns
-               if not _looks_like_id(c) and len(_numeric_values(wb.rows, c)) >= 0.6 * len(wb.rows)]
-    labels = [c for c in wb.columns if c not in numeric]
-    if not numeric:
+    plan = _plan(wb)
+    if plan is None or not plan.metric or not plan.points:
         return None
-    x = labels[0] if labels else None
-    y = numeric[:1] if wb.chart_type == "pie" else numeric[:3]
-    data = []
-    for i, r in enumerate(wb.rows[:30]):
-        point: dict[str, Any] = {"label": str(r.get(x)) if x else str(i + 1)}
-        for c in y:
-            v = _numeric_values([r], c)
-            point[c] = v[0] if v else 0
-        data.append(point)
-    return {"id": f"chart-{wb.title}", "type": wb.chart_type, "title": f"{wb.title} — {', '.join(y)}",
-            "data": data, "xKey": "label", "yKeys": y}
+    key = plan.metric
+    data = [{"label": lbl, key: round(v, 4)} for lbl, v in plan.points]
+    return {"id": f"chart-{wb.title}", "type": plan.chart_type, "title": plan.chart_title,
+            "data": data, "xKey": "label", "yKeys": [key]}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -681,7 +744,8 @@ async def _resume_pending_from_text(msg: str, state: ChatState) -> Optional[Chat
     from app.agents.intent_router import CHART_TYPES, THEME_IDS, _find
     lower = msg.lower()
     theme = _find(lower, THEME_IDS) or state.pending.theme_id
-    chart = _find(lower, CHART_TYPES)
+    chart = _find(lower, CHART_TYPES) or (
+        "auto" if re.search(r"\b(auto|smart|best|recommended|you choose|any)\b", lower) else None)
     if theme or chart or lower in ("default", "skip", "any", "you choose", "ok"):
         return await _complete_pending(state, theme, chart)
     state.pending = None
