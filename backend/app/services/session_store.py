@@ -5,7 +5,6 @@ Sessions are stored as JSON in Redis with a 24h TTL.
 Falls back to in-memory dict if Redis is unavailable.
 """
 import json
-import asyncio
 from typing import Optional
 from app.config import settings
 from app.utils.logger import get_logger
@@ -25,12 +24,17 @@ class RedisSessionStore:
         if self._use_fallback:
             return None
         if self._redis is None:
+            if not settings.redis_url:
+                self._use_fallback = True
+                return None
             try:
                 import redis.asyncio as aioredis
                 self._redis = aioredis.from_url(
                     settings.redis_url,
                     encoding="utf-8",
                     decode_responses=True,
+                    socket_connect_timeout=3,
+                    socket_timeout=5,
                 )
                 await self._redis.ping()
                 logger.info("Redis session store connected")
@@ -39,6 +43,10 @@ class RedisSessionStore:
                 self._use_fallback = True
                 self._redis = None
         return self._redis
+
+    async def client(self):
+        """The Redis client, or None when Redis is unavailable (in-memory mode)."""
+        return await self._get_redis()
 
     async def set(self, session_id: str, state_dict: dict):
         r = await self._get_redis()

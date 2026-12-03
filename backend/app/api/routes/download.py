@@ -1,57 +1,45 @@
-"""
-Download Route — Phase 5
-Serves generated Excel files securely from workspace/excels/.
-Enforces sandbox — no path traversal allowed.
-"""
-from fastapi import APIRouter, HTTPException
+"""Download generated Excel files — authenticated, owner-only (excels/<user_id>/)."""
+import re
+
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
-from pathlib import Path
-from app.config import settings
+
+from app.api.deps import current_user_id
+from app.services.workspace_service import workspace_service
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 router = APIRouter()
 
+_SAFE_NAME = re.compile(r"^[\w\-. ]+\.xlsx$")
+
 
 @router.get("/excel/{filename}")
-async def download_excel(filename: str):
-    """
-    Serve an Excel file from workspace/excels/.
-    filename must be a plain filename with no path separators.
-    """
-    # Security: reject any path traversal attempt
-    if "/" in filename or "\\" in filename or ".." in filename:
+async def download_excel(filename: str, user_id: str = Depends(current_user_id)):
+    if not _SAFE_NAME.match(filename) or ".." in filename:
         raise HTTPException(400, "Invalid filename")
 
-    excels_dir = settings.workspace_path / "excels"
-    file_path = (excels_dir / filename).resolve()
-
-    # Double-check it's still inside workspace
-    if not str(file_path).startswith(str(excels_dir.resolve())):
+    user_dir = workspace_service.user_dir("excels", user_id)
+    file_path = (user_dir / filename).resolve()
+    if not workspace_service.is_inside(file_path, user_dir):
         raise HTTPException(403, "Access denied")
-
-    if not file_path.exists():
-        raise HTTPException(404, f"File not found: {filename}")
+    if not file_path.is_file():
+        raise HTTPException(404, "File not found")
 
     logger.info("file_download", filename=filename)
-
     return FileResponse(
         path=str(file_path),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
 @router.get("/list")
-async def list_downloads():
-    """List all available Excel files for download."""
-    excels_dir = settings.workspace_path / "excels"
-    if not excels_dir.exists():
-        return {"files": []}
-
+async def list_downloads(user_id: str = Depends(current_user_id)):
+    """The current user's Excel files, newest first."""
+    user_dir = workspace_service.user_dir("excels", user_id)
     files = []
-    for f in sorted(excels_dir.glob("*.xlsx"), key=lambda x: x.stat().st_mtime, reverse=True):
+    for f in sorted(user_dir.glob("*.xlsx"), key=lambda x: x.stat().st_mtime, reverse=True):
         stat = f.stat()
         files.append({
             "filename": f.name,
@@ -59,5 +47,4 @@ async def list_downloads():
             "modified": stat.st_mtime,
             "download_url": f"/api/download/excel/{f.name}",
         })
-
     return {"files": files}

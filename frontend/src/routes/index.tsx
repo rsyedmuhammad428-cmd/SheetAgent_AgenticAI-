@@ -17,16 +17,28 @@ import { ChartView } from "@/components/sheet-agent/ChartView";
 import { LeftSidebar } from "@/components/sheet-agent/LeftSidebar";
 import { AuthPage } from "@/components/sheet-agent/AuthPage";
 import { getPakistanGreeting } from "@/lib/utils";
+import { isLoggedIn, getSavedUser, logout as authLogout, getMe, type User } from "@/lib/auth";
 import {
-  isLoggedIn, getSavedUser, logout as authLogout,
-  getMe, getToken, type User,
-} from "@/lib/auth";
-import {
-  sendMessage, uploadFile, downloadExcel, fetchChatHistory, fetchChatMessages, deleteChatSession,
-  abortCurrentRequest, connectWebSocket, disconnectWebSocket,
-  actionToMessageFields, detectPastedTable,
-  type AgentFile, type ChartData, type ChatMessage, type ChatSession,
-  type ClarifyOption, type SheetData,
+  sendMessage,
+  uploadFile,
+  downloadExcel,
+  fetchChatHistory,
+  fetchChatMessages,
+  deleteChatSession,
+  fetchSessionState,
+  abortCurrentRequest,
+  connectWebSocket,
+  disconnectWebSocket,
+  actionToMessageFields,
+  previewFrom,
+  ApiError,
+  type AgentFile,
+  type BackendChatResponse,
+  type ChartData,
+  type ChatMessage,
+  type ChatSession,
+  type ClarifyOption,
+  type SheetData,
 } from "@/lib/sheet-agent";
 import { LogOut, User as UserIcon, Menu } from "lucide-react";
 
@@ -45,47 +57,54 @@ const uid = () => `${Date.now()}-${++idc}`;
 
 function SheetAgentPage() {
   // ── Auth state (SSR-safe: always start null/true) ───────────────────────
-  const [user,         setUser]         = useState<User | null>(null);
+  const [user, setUser] = useState<User | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
-  const [recentChats,  setRecentChats]  = useState<ChatSession[]>([]);
+  const [recentChats, setRecentChats] = useState<ChatSession[]>([]);
   const [chatsLoading, setChatsLoading] = useState(false);
 
   useEffect(() => {
-    if (!isLoggedIn()) { setAuthChecking(false); return; }
+    if (!isLoggedIn()) {
+      setAuthChecking(false);
+      return;
+    }
     const cached = getSavedUser();
     if (cached) setUser(cached);
     getMe()
       .then((u) => setUser(u))
-      .catch(() => { authLogout(); setUser(null); })
+      .catch(() => {
+        authLogout();
+        setUser(null);
+      })
       .finally(() => setAuthChecking(false));
   }, []);
 
   useEffect(() => {
     if (!user) return;
     setChatsLoading(true);
-    fetchChatHistory(getToken())
+    fetchChatHistory()
       .then(setRecentChats)
       .catch(() => setRecentChats([]))
       .finally(() => setChatsLoading(false));
   }, [user]);
 
   // ── App state ────────────────────────────────────────────────────────────
-  const [messages,     setMessages]     = useState<ChatMessage[]>([]);
-  const [status,       setStatus]       = useState<"idle" | "loading">("idle");
-  const [sheet,        setSheet]        = useState<SheetData | null>(null);
-  const [charts,       setCharts]       = useState<ChartData[]>([]);
-  const [files,        setFiles]        = useState<AgentFile[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [status, setStatus] = useState<"idle" | "loading">("idle");
+  const [sheet, setSheet] = useState<SheetData | null>(null);
+  const [charts, setCharts] = useState<ChartData[]>([]);
+  const [files, setFiles] = useState<AgentFile[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | undefined>();
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [progress, setProgress] = useState<string | null>(null);
 
   // Sidebar: open by default on desktop, closed on mobile
   const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 1024 : true
+    typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
   );
 
-  const sessionIdRef    = useRef<string | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
   const uploadedPathRef = useRef<string | null>(null);
-  const seenFilenames   = useRef<Set<string>>(new Set());
+  const seenFilenames = useRef<Set<string>>(new Set());
 
   function resetConversationView() {
     disconnectWebSocket();
@@ -97,6 +116,7 @@ function SheetAgentPage() {
     setCharts([]);
     setFiles([]);
     setActiveFileId(undefined);
+    setProgress(null);
   }
 
   // ── Pakistan-time greeting (updates every minute) ─────────────────────
@@ -128,16 +148,25 @@ function SheetAgentPage() {
     setActiveChatId(chatId);
     sessionIdRef.current = chatId;
     try {
-      const stored = await fetchChatMessages(chatId, getToken() ?? undefined);
-      setMessages(stored.map((m) => ({
-        id: m.id,
-        role: m.role,
-        text: m.text,
-        attachedFileName: typeof m.action?.attached_file_name === "string"
-          ? m.action.attached_file_name
-          : undefined,
-        ...actionToMessageFields(m.action || {}),
-      })));
+      const [stored, session] = await Promise.all([
+        fetchChatMessages(chatId),
+        fetchSessionState(chatId).catch(() => undefined),
+      ]);
+      setMessages(
+        stored.map((m) => ({
+          id: m.id,
+          role: m.role,
+          text: m.text,
+          attachedFileName:
+            typeof m.action?.attached_file_name === "string"
+              ? m.action.attached_file_name
+              : undefined,
+          ...actionToMessageFields(m.action || {}),
+        })),
+      );
+      const { sheet: restored, charts: restoredCharts } = previewFrom(session);
+      setSheet(restored);
+      setCharts(restoredCharts);
       setupWs(chatId);
     } catch {
       toast.error("Could not load that conversation.");
@@ -146,12 +175,16 @@ function SheetAgentPage() {
 
   async function refreshChatHistory() {
     if (!user) return;
-    try { setRecentChats(await fetchChatHistory(getToken())); } catch {}
+    try {
+      setRecentChats(await fetchChatHistory());
+    } catch {
+      /* sidebar refresh is best-effort */
+    }
   }
 
   const handleDeleteChat = async (chatId: string) => {
     try {
-      await deleteChatSession(chatId, getToken() ?? undefined);
+      await deleteChatSession(chatId);
       // Remove from local state immediately (no reload needed)
       setRecentChats((prev) => prev.filter((c) => c.id !== chatId));
       // If the deleted chat was the active one, clear the view
@@ -164,13 +197,22 @@ function SheetAgentPage() {
   function setupWs(sessionId: string) {
     connectWebSocket(sessionId, (event) => {
       const { type, data } = event as { type: string; data: Record<string, unknown> };
+      if (type === "log" && typeof data?.message === "string") {
+        setProgress(data.message);
+        return;
+      }
       if (type === "excel_ready") {
         const filename = String(data.filename ?? "");
-        const title    = String(data.title    ?? "Excel file");
+        const title = String(data.title ?? "Excel file");
         if (!filename || seenFilenames.current.has(filename)) return;
         seenFilenames.current.add(filename);
-        addMsg({ role: "assistant", text: `✅ **${title}** is ready!`,
-                 trigger: "download", filename, fileTitle: title });
+        addMsg({
+          role: "assistant",
+          text: `✅ **${title}** is ready!`,
+          trigger: "download",
+          filename,
+          fileTitle: title,
+        });
       }
     });
   }
@@ -180,57 +222,62 @@ function SheetAgentPage() {
   }
 
   // ── Backend call ─────────────────────────────────────────────────────────
-  async function callBackend(text: string, attachedFileName?: string) {
+  function applyResponse(res: BackendChatResponse) {
+    if (res.session_id && res.session_id !== sessionIdRef.current) {
+      sessionIdRef.current = res.session_id;
+      setupWs(res.session_id);
+    }
+    if (res.session_id) setActiveChatId(res.session_id);
+
+    const extra = actionToMessageFields(res.action);
+    const duplicateDownload =
+      extra.trigger === "download" && extra.filename && seenFilenames.current.has(extra.filename);
+    if (extra.trigger === "download" && extra.filename) seenFilenames.current.add(extra.filename);
+    addMsg(
+      duplicateDownload
+        ? { role: "assistant", text: res.text }
+        : { role: "assistant", text: res.text, ...extra },
+    );
+
+    if (res.action?.preview) {
+      const { sheet: next, charts: nextCharts } = previewFrom(res.action);
+      setSheet(next);
+      setCharts(nextCharts);
+    }
+    refreshChatHistory();
+  }
+
+  function handleRequestError(err: unknown) {
+    const e = err as { name?: string; message?: string };
+    if (e?.name === "AbortError") return;
+    if (err instanceof ApiError && err.status === 401) {
+      toast.error(err.message);
+      handleLogout();
+      return;
+    }
+    const reachable = err instanceof ApiError;
+    addMsg({ role: "assistant", text: `❌ ${e?.message ?? "Could not reach the server"}` });
+    if (!reachable) toast.error("Server not reachable — please check your connection.");
+  }
+
+  async function run(text: string, uploadedPath: string | null, attachedFileName?: string) {
     setStatus("loading");
+    setProgress(null);
     try {
-      const res = await sendMessage(
-        text,
-        sessionIdRef.current,
-        uploadedPathRef.current,
-        attachedFileName,
-      );
-      if (res.session_id && res.session_id !== sessionIdRef.current) {
-        sessionIdRef.current = res.session_id;
-        setActiveChatId(res.session_id);
-        setupWs(res.session_id);
-      } else if (res.session_id) {
-        setActiveChatId(res.session_id);
-      }
-      uploadedPathRef.current = null;
-      const extra = actionToMessageFields(res.action);
-      if (extra.trigger === "download" && extra.filename &&
-          seenFilenames.current.has(extra.filename)) {
-        addMsg({ role: "assistant", text: res.text });
-      } else {
-        if (extra.trigger === "download" && extra.filename)
-          seenFilenames.current.add(extra.filename);
-        addMsg({ role: "assistant", text: res.text, ...extra });
-      }
-      refreshChatHistory();
+      applyResponse(await sendMessage(text, sessionIdRef.current, uploadedPath, attachedFileName));
     } catch (err: unknown) {
-      const e = err as { name?: string; message?: string };
-      if (e?.name === "AbortError") return;
-      const lastUser = [...messages].reverse().find((m) => m.role === "user");
-      const localSheet = lastUser ? detectPastedTable(lastUser.text) : null;
-      if (localSheet) {
-        addMsg({
-          role: "assistant",
-          text: `I found **${localSheet.rows.length} rows**.\nWhat would you like me to build?`,
-          trigger: "clarify",
-          options: [
-            { id: "basic",          label: "📋 Basic Sheet" },
-            { id: "with_chart",     label: "📊 + Bar Chart" },
-            { id: "with_dashboard", label: "📈 + Dashboard" },
-            { id: "full",           label: "🎯 Full (Recommended)", recommended: true },
-          ],
-        });
-      } else {
-        addMsg({ role: "assistant", text: `❌ ${e?.message ?? "Could not reach backend"}.` });
-        toast.error("Backend not reachable — is the server running?");
-      }
+      handleRequestError(err);
     } finally {
       setStatus("idle");
+      setProgress(null);
     }
+  }
+
+  async function callBackend(text: string, attachedFileName?: string) {
+    // The server remembers the file after this message, so send its path once.
+    const uploadedPath = uploadedPathRef.current;
+    uploadedPathRef.current = null;
+    await run(text, uploadedPath, attachedFileName);
   }
 
   const handleSend = (text: string, attachedFileName?: string) => {
@@ -238,7 +285,8 @@ function SheetAgentPage() {
     callBackend(text, attachedFileName);
   };
   const handleStop = () => {
-    abortCurrentRequest(); setStatus("idle");
+    abortCurrentRequest();
+    setStatus("idle");
     addMsg({ role: "assistant", text: "⏹ Stopped. Send a new message whenever you're ready." });
   };
   const handleUpload = async (file: File) => {
@@ -256,44 +304,21 @@ function SheetAgentPage() {
   const handleDownload = async (filename: string) => {
     try {
       const blob = await downloadExcel(filename);
-      const url  = URL.createObjectURL(blob);
-      const a    = document.createElement("a");
-      a.href = url; a.download = filename;
-      document.body.appendChild(a); a.click();
-      document.body.removeChild(a); URL.revokeObjectURL(url);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
     } catch (err: unknown) {
       toast.error(`Download failed: ${(err as { message?: string })?.message ?? "unknown"}`);
     }
   };
   const handlePickOption = async (opt: ClarifyOption) => {
     addMsg({ role: "user", text: opt.label });
-    setStatus("loading");
-    try {
-      // HITL choices have IDs like "theme_blue", "graph_bar"
-      // Regular clarify choices have IDs like "basic", "with_chart"
-      const isHitl = opt.id.startsWith("theme_") || opt.id.startsWith("graph_");
-      const msgToSend = isHitl ? `__choice:${opt.id}` : `__choice:${opt.id}`;
-      const res  = await sendMessage(msgToSend, sessionIdRef.current, null);
-      if (res.session_id && res.session_id !== sessionIdRef.current) {
-        sessionIdRef.current = res.session_id;
-        setActiveChatId(res.session_id);
-        setupWs(res.session_id);
-      }
-      const extra = actionToMessageFields(res.action);
-      if (extra.trigger === "download" && extra.filename &&
-          seenFilenames.current.has(extra.filename)) {
-        addMsg({ role: "assistant", text: res.text });
-      } else {
-        if (extra.trigger === "download" && extra.filename)
-          seenFilenames.current.add(extra.filename);
-        addMsg({ role: "assistant", text: res.text, ...extra });
-      }
-      if (extra.trigger === "download") refreshChatHistory();
-    } catch {
-      addMsg({ role: "assistant", text: "Backend not reachable. Please try again." });
-    } finally {
-      setStatus("idle");
-    }
+    await run(`__choice:${opt.id}`, null);
   };
 
   const hasArtifacts = useMemo(() => sheet !== null || charts.length > 0, [sheet, charts]);
@@ -319,7 +344,7 @@ function SheetAgentPage() {
     );
   }
 
-  const firstName  = user.full_name?.split(" ")[0] ?? "there";
+  const firstName = user.full_name?.split(" ")[0] ?? "there";
   const showWelcome = messages.length === 0;
 
   // ── Main app ──────────────────────────────────────────────────────────────
@@ -363,7 +388,6 @@ function SheetAgentPage() {
 
       {/* ── Body ───────────────────────────────────────────────────────── */}
       <div className="relative flex flex-1 overflow-hidden">
-
         {/* Sidebar */}
         <LeftSidebar
           files={files}
@@ -379,11 +403,13 @@ function SheetAgentPage() {
         />
 
         {/* Chat panel — fills all remaining space */}
-        <section className={cn(
-          "flex min-w-0 flex-1 flex-col",
-          // On desktop with artifacts: fixed width chat + artifact panel
-          hasArtifacts && "lg:max-w-[480px]",
-        )}>
+        <section
+          className={cn(
+            "flex min-w-0 flex-1 flex-col",
+            // On desktop with artifacts: fixed width chat + artifact panel
+            hasArtifacts && "lg:max-w-[480px]",
+          )}
+        >
           <ChatPanel
             key={activeChatId ?? "new-chat"}
             messages={messages}
@@ -393,13 +419,10 @@ function SheetAgentPage() {
             onUpload={handleUpload}
             onDownload={handleDownload}
             onPickOption={handlePickOption}
+            progressText={progress}
             showWelcome={showWelcome}
             welcomeSlot={
-              <WelcomeScreen
-                onPick={handleSend}
-                greeting={greeting}
-                userName={firstName}
-              />
+              <WelcomeScreen onPick={handleSend} greeting={greeting} userName={firstName} />
             }
           />
         </section>
@@ -408,8 +431,10 @@ function SheetAgentPage() {
         {hasArtifacts && (
           <section className="hidden flex-1 overflow-y-auto bg-muted/20 p-4 lg:block lg:p-6">
             <div className="mx-auto max-w-5xl space-y-6">
-              {sheet  && <SheetView  sheet={sheet} />}
-              {charts.map((c) => <ChartView key={c.id} chart={c} />)}
+              {sheet && <SheetView sheet={sheet} />}
+              {charts.map((c) => (
+                <ChartView key={c.id} chart={c} />
+              ))}
             </div>
           </section>
         )}

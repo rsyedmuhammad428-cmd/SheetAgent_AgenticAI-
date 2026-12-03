@@ -1,30 +1,19 @@
 """
-SheetAgent AI — file_extractor.py (v6 FINAL)
+File extraction: CSV, Excel, PDF, images, Word and text -> rows + text.
 
-KEY FIXES:
-
-1. MULTI-PAGE PDF (main bug from screenshots):
-   - Smart repeat-header detection: if page 2's table[0] matches the column
-     headers from page 1, it is skipped (it's just a repeated header row).
-     If it does NOT match, it is treated as a data row and included.
-   - After pdfplumber table extraction, if we also collected text from all pages,
-     we run Gemini text extraction on the full text and MERGE any rows that
-     table extraction missed. This catches highlighted/coloured rows that
-     pdfplumber may have missed as separate table objects.
-
-2. IMAGE EXTRACTION (PNG/JPG/JPEG kept — improved pipeline):
-   - 3-pass: JSON Vision → OCR Vision → Gemini text parse on OCR result
-   - Added pytesseract as an optional 4th fallback (if installed).
-   - Images are kept in the supported formats — the Vision pipeline is now
-     robust enough to handle data tables in images.
-
-3. ALL PAGES: pdfplumber reads up to 100 pages, pdf2image renders up to 20.
+Images (and scanned PDF pages) go through the LLM failover controller
+(Gemini -> OpenRouter vision model):
+  1. structured pass: headers/rows/summary/description as JSON
+  2. transcription pass: verbatim text -> table parsers -> LLM text parse
+  3. local pytesseract, if installed, when no provider is available
 """
-import asyncio
+import io
 import json
 import logging
 import re
 from pathlib import Path
+
+from app.utils.data import clean_rows, coerce as _coerce
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +56,8 @@ class FileExtractor:
                 result["file_summary"]   = f"File: {fp.name} (unsupported type)"
                 return result
 
+            result["extracted_data"] = clean_rows(result["extracted_data"])
+            result["extracted_columns"] = [str(c) for c in result["extracted_columns"]]
             result["success"]   = True
             result["row_count"] = len(result["extracted_data"])
             result["file_summary"] = self._build_summary(result)
@@ -83,35 +74,54 @@ class FileExtractor:
 
     async def _extract_csv(self, fp: Path, result: dict):
         import pandas as pd
-        df = pd.read_csv(fp, encoding="utf-8", on_bad_lines="skip")
-        df = df.where(df.notna(), None)
-        result["extracted_data"]    = df.to_dict(orient="records")
+        df = None
+        for encoding in ("utf-8-sig", "latin-1"):
+            try:
+                # sep=None sniffs comma / semicolon / tab
+                df = pd.read_csv(fp, sep=None, engine="python", encoding=encoding,
+                                 on_bad_lines="skip")
+                break
+            except UnicodeDecodeError:
+                continue
+        if df is None:
+            raise ValueError(f"Could not decode {fp.name}")
+        df = df.dropna(how="all")
+        df.columns = [str(c).strip() for c in df.columns]
+        result["extracted_data"] = df.to_dict(orient="records")
         result["extracted_columns"] = list(df.columns)
-        result["extracted_text"]    = (
+        result["extracted_text"] = (
             f"CSV — {len(df)} rows, {len(df.columns)} columns.\n"
-            f"Columns: {list(df.columns)}\nRows: {len(df)}\n"
+            f"Columns: {list(df.columns)}\n"
             f"Sample (first 10):\n{df.head(10).to_string()}"
         )
 
     # ── Excel ─────────────────────────────────────────────────────────────────
 
     async def _extract_excel(self, fp: Path, result: dict):
+        """Rows come from the first non-empty sheet, plus any later sheets with
+        the same columns. Every sheet is described in the text."""
         import pandas as pd
-        xl       = pd.ExcelFile(fp, engine="openpyxl")
-        all_data, all_cols, parts = [], [], []
-        for sheet_name in xl.sheet_names[:5]:
-            df = pd.read_excel(fp, sheet_name=sheet_name, engine="openpyxl")
-            df = df.where(df.notna(), None)
-            all_data.extend(df.to_dict(orient="records"))
-            if not all_cols:
-                all_cols = list(df.columns)
+        sheets = pd.read_excel(fp, sheet_name=None)  # openpyxl for xlsx, xlrd (if installed) for xls
+        all_data: list = []
+        all_cols: list = []
+        parts = []
+        for sheet_name, df in list(sheets.items())[:10]:
+            df = df.dropna(how="all").dropna(axis=1, how="all")
+            df.columns = [str(c).strip() for c in df.columns]
             parts.append(
                 f"Sheet '{sheet_name}': {len(df)} rows, cols: {list(df.columns)}\n"
                 f"{df.head(10).to_string()}"
             )
-        result["extracted_data"]    = all_data
+            if df.empty:
+                continue
+            if not all_cols:
+                all_cols = list(df.columns)
+                all_data.extend(df.to_dict(orient="records"))
+            elif list(df.columns) == all_cols:
+                all_data.extend(df.to_dict(orient="records"))
+        result["extracted_data"] = all_data
         result["extracted_columns"] = all_cols
-        result["extracted_text"]    = "\n\n".join(parts)
+        result["extracted_text"] = "\n\n".join(parts)
 
     # ── PDF ───────────────────────────────────────────────────────────────────
 
@@ -347,118 +357,64 @@ class FileExtractor:
     # ── Image (PNG/JPG/JPEG/etc) ──────────────────────────────────────────────
 
     async def _extract_image(self, fp: Path, result: dict, session_id: str):
-        """
-        3-pass + optional 4th pass (pytesseract):
+        from app.agents.quota_helper import is_quota_error
+        from app.services.gemini_service import LLMProviderError, gemini_service
 
-        Pass 1 — JSON Vision prompt: ask Gemini to return structured JSON.
-        Pass 2 — OCR Vision: verbatim text transcription → 5-layer parser.
-        Pass 3 — Gemini text extraction on OCR output.
-        Pass 4 — pytesseract local OCR (if installed, no API call needed).
-        """
+        image = _prepare_image(fp)
+        rows: list = []
+        headers: list = []
+        summary = ""
+        description = ""
+        transcript = ""
+        provider_error: Exception | None = None
+
         try:
-            import google.generativeai as genai
-            import PIL.Image
-            from app.config import settings
-            from app.agents.rate_limiter import _vision_call_with_retry
+            # Pass 1: structured JSON
+            try:
+                obj = await gemini_service.vision_json(_IMAGE_JSON_PROMPT, [image])
+                rows, headers, summary, description = _rows_from_vision_obj(obj)
+                logger.info("[Extractor] Vision structured pass: %d rows", len(rows))
+            except ValueError as e:  # unparseable JSON, try transcription
+                logger.warning("[Extractor] Vision JSON unparseable: %s", e)
 
-            genai.configure(api_key=settings.gemini_api_key)
-            model = genai.GenerativeModel("gemini-1.5-flash")
-            img   = PIL.Image.open(str(fp))
-
-            # ── Pass 1: Structured JSON ───────────────────────────────────
-            json_prompt = """You are a data extraction expert. Look at this image carefully.
-
-This image may show a spreadsheet, a data table, or text containing structured data.
-
-YOUR TASK: Extract every row of data and return as JSON.
-
-STRICT RULES:
-1. Copy EVERY value EXACTLY as it appears. Never invent or replace any value.
-2. Do NOT use Alice, Bob, Item A, Field 1, or any placeholder. Use actual values.
-3. Use the EXACT column header text from the image.
-4. Extract ALL rows visible — never skip or truncate.
-5. Numbers must be actual numbers: 125.50 not "$125.50".
-
-Return ONLY this JSON (no markdown, no code fences, start with {):
-{
-  "headers": ["ExactHeader1", "ExactHeader2"],
-  "rows": [["actualValue", 123], ["actualValue", 456]],
-  "summary": "What this image shows"
-}"""
-
-            response1 = await _vision_call_with_retry(model, [img, json_prompt])
-            raw1 = response1.text.strip() if response1.text else ""
-            logger.info(f"[Extractor] Vision P1 ({len(raw1)} chars): {raw1[:200]}")
-
-            rows, headers, summary = _parse_vision_response(raw1)
-            logger.info(f"[Extractor] P1 parsed: {len(rows)} rows")
-
-            # ── Pass 2: Verbatim OCR ─────────────────────────────────────
-            ocr_text = ""
+            # Pass 2: verbatim transcription -> parsers -> LLM text parse
             if not rows:
-                ocr_prompt = (
-                    "Read every character in this image exactly as written. "
-                    "Output all text, numbers, symbols, and punctuation. "
-                    "Preserve line breaks. Do not summarize anything."
-                )
-                response2 = await _vision_call_with_retry(model, [img, ocr_prompt])
-                ocr_text  = response2.text.strip() if response2.text else ""
-                logger.info(f"[Extractor] P2 OCR ({len(ocr_text)} chars): {ocr_text[:200]}")
-
-                if ocr_text:
-                    rows, headers, summary = _parse_vision_response(ocr_text)
-                    logger.info(f"[Extractor] P2 parsed: {len(rows)} rows")
-
-            # ── Pass 3: Gemini text extraction on OCR ────────────────────
-            if not rows and ocr_text:
-                logger.info("[Extractor] P3: Gemini text extraction on OCR")
-                rows = await _gemini_extract_structured(ocr_text)
-                if rows:
-                    headers = list(rows[0].keys())
-                    summary = "Extracted via OCR + Gemini"
-                    logger.info(f"[Extractor] P3: {len(rows)} rows")
-
-            # ── Pass 4: pytesseract local OCR (no API call) ───────────────
-            if not rows:
-                logger.info("[Extractor] P4: trying pytesseract")
-                try:
-                    import pytesseract
-                    tess_text = pytesseract.image_to_string(img)
-                    if tess_text.strip():
-                        rows_t, headers_t, _ = _parse_vision_response(tess_text)
-                        if rows_t:
-                            rows    = rows_t
-                            headers = headers_t
-                            summary = "Extracted via pytesseract OCR"
-                            logger.info(f"[Extractor] P4 pytesseract: {len(rows)} rows")
-                except ImportError:
-                    pass
-                except Exception as te:
-                    logger.debug(f"[Extractor] pytesseract: {te}")
-
-            # ── Store result ──────────────────────────────────────────────
-            if rows:
-                result["extracted_data"]    = rows
-                result["extracted_columns"] = headers
-                result["row_count"]         = len(rows)
-                result["extracted_text"]    = (
-                    f"Image: {fp.name} | {summary} | "
-                    f"{len(rows)} rows, columns: {headers}"
-                )
-                logger.info(f"[Extractor] Image done: {len(rows)} rows, cols={headers}")
-            else:
-                # Keep raw text so chat_agent can retry with Gemini
-                result["extracted_text"]    = ocr_text or raw1 or ""
-                result["extracted_data"]    = []
-                result["extracted_columns"] = []
-                logger.warning("[Extractor] Image: all passes got 0 rows")
-
-        except Exception as e:
-            from app.agents.quota_helper import is_quota_error
-            logger.error(f"[Extractor] Image failed: {e}", exc_info=True)
-            result["extracted_text"] = f"Image extraction error: {e}"
+                transcript = (await gemini_service.vision(_IMAGE_OCR_PROMPT, [image])).strip()
+                logger.info("[Extractor] Vision transcription: %d chars", len(transcript))
+                if transcript:
+                    rows, headers, summary = _parse_vision_response(transcript)
+                    if not rows:
+                        rows = await _gemini_extract_structured(transcript)
+                        headers = list(rows[0].keys()) if rows else []
+        except LLMProviderError as e:
             if is_quota_error(e):
                 raise
+            provider_error = e
+            logger.warning("[Extractor] Vision providers unavailable: %s", e)
+
+        # Pass 3: local OCR (no API) if nothing else worked
+        if not rows and not transcript:
+            transcript = _local_ocr(fp)
+            if transcript:
+                rows, headers, summary = _parse_vision_response(transcript)
+
+        if not rows and not transcript and not description and provider_error:
+            raise provider_error
+
+        result["extracted_data"] = rows
+        result["extracted_columns"] = headers
+        result["row_count"] = len(rows)
+        parts = [f"Image: {fp.name}"]
+        if summary:
+            parts.append(f"Summary: {summary}")
+        if description:
+            parts.append(f"Description: {description}")
+        if transcript:
+            parts.append(f"Text in image:\n{transcript[:20000]}")
+        elif rows:
+            parts.append(f"{len(rows)} rows, columns: {headers}")
+        result["extracted_text"] = "\n".join(parts)
+        logger.info("[Extractor] Image done: %d rows, cols=%s", len(rows), headers)
 
     # ── Word ──────────────────────────────────────────────────────────────────
 
@@ -533,6 +489,97 @@ Return ONLY this JSON (no markdown, no code fences, start with {):
         }
 
 
+# ── Image helpers ─────────────────────────────────────────────────────────────
+
+_IMAGE_JSON_PROMPT = """You are a precise data-extraction engine. Study this image.
+
+If it contains a table, spreadsheet, list, receipt, invoice, form or any other
+structured data, extract EVERY row.
+
+Rules:
+1. Copy every value exactly as shown. Never invent, guess or use placeholders.
+2. Use the exact column headers from the image. If there are none, choose short
+   descriptive headers.
+3. Include all visible rows; do not truncate. Skip only grand-total rows.
+4. Numbers as numbers: 125.5 not "$125.50". Keep text such as IDs as strings.
+5. If the image has no structured data, return empty headers and rows.
+
+Return JSON with exactly these keys:
+{"headers": ["..."], "rows": [["...", 1]], "summary": "one line: what the data is",
+ "description": "2-4 sentences describing the image, including any text that is not part of the table"}"""
+
+_IMAGE_OCR_PROMPT = (
+    "Transcribe all text in this image exactly as written, top to bottom. "
+    "For tables, output one row per line with cells separated by ' | ' and the "
+    "header row first. Do not summarise, explain or add anything."
+)
+
+_MAX_IMAGE_SIDE = 2048
+_MAX_RAW_BYTES = 4 * 1024 * 1024
+_PASSTHROUGH_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                     ".webp": "image/webp"}
+
+
+def _prepare_image(fp: Path) -> tuple[bytes, str]:
+    """Return (bytes, mime). Re-encode only when the format or size needs it."""
+    raw = fp.read_bytes()
+    mime = _PASSTHROUGH_MIME.get(fp.suffix.lower())
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(raw)) as img:
+            needs_resize = max(img.size) > _MAX_IMAGE_SIDE
+            if mime and not needs_resize and len(raw) <= _MAX_RAW_BYTES:
+                return raw, mime
+            img = ImageOps.exif_transpose(img)
+            if needs_resize:
+                img.thumbnail((_MAX_IMAGE_SIDE, _MAX_IMAGE_SIDE))
+            img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=90, optimize=True)
+            return buf.getvalue(), "image/jpeg"
+    except Exception as e:  # unreadable by PIL: send as-is
+        logger.warning("[Extractor] Could not pre-process image %s: %s", fp.name, e)
+        return raw, mime or "image/png"
+
+
+def _rows_from_vision_obj(obj) -> tuple[list, list, str, str]:
+    """(rows, headers, summary, description) from the structured vision JSON."""
+    if isinstance(obj, list):  # model returned rows directly
+        rows = [r for r in obj if isinstance(r, dict)]
+        return rows, (list(rows[0].keys()) if rows else []), "", ""
+    if not isinstance(obj, dict):
+        return [], [], "", ""
+    headers = [str(h).strip() for h in (obj.get("headers") or []) if str(h).strip()]
+    summary = str(obj.get("summary") or "")
+    description = str(obj.get("description") or "")
+    rows = []
+    for raw_row in obj.get("rows") or []:
+        if isinstance(raw_row, dict):
+            rows.append({str(k): _coerce(v) if isinstance(v, str) else v for k, v in raw_row.items()})
+            continue
+        if not isinstance(raw_row, (list, tuple)) or not headers:
+            continue
+        padded = list(raw_row) + [""] * max(0, len(headers) - len(raw_row))
+        rows.append({h: (v if isinstance(v, (int, float)) else _coerce(str(v)))
+                     for h, v in zip(headers, padded[:len(headers)])})
+    if rows and not headers:
+        headers = list(rows[0].keys())
+    return rows, headers, summary, description
+
+
+def _local_ocr(fp: Path) -> str:
+    try:
+        import pytesseract
+        from PIL import Image
+        with Image.open(fp) as img:
+            return pytesseract.image_to_string(img).strip()
+    except ImportError:
+        return ""
+    except Exception as e:
+        logger.debug("[Extractor] pytesseract failed: %s", e)
+        return ""
+
+
 # ── Row merge helper ──────────────────────────────────────────────────────────
 
 def _merge_rows(table_rows: list, gemini_rows: list, headers: list) -> list:
@@ -590,32 +637,6 @@ async def _gemini_extract_structured(text: str) -> list[dict]:
         return []
 
 
-# ── Vision call with retry ────────────────────────────────────────────────────
-
-async def _vision_call_with_retry(model, parts, max_retries=3):
-    """Run model.generate_content() in a thread with RPM auto-retry."""
-    from app.agents.rate_limiter import _is_rpm_error, _is_daily_error, _get_retry_delay
-    loop = asyncio.get_event_loop()
-    last_exc = None
-    for attempt in range(1, max_retries + 1):
-        try:
-            return await loop.run_in_executor(None, lambda: model.generate_content(parts))
-        except Exception as e:
-            if _is_daily_error(e):
-                raise
-            if _is_rpm_error(e):
-                wait = _get_retry_delay(e) + 2
-                logger.warning(
-                    f"[Vision] RPM hit attempt {attempt}/{max_retries} "
-                    f"— waiting {wait:.0f}s"
-                )
-                await asyncio.sleep(wait)
-                last_exc = e
-                continue
-            raise
-    raise last_exc
-
-
 # ── Vision response parser — 5 layers ─────────────────────────────────────────
 
 def _parse_vision_response(raw: str) -> tuple[list, list, str]:
@@ -656,7 +677,8 @@ def _parse_vision_response(raw: str) -> tuple[list, list, str]:
 
     # 2. CSV / delimiter
     lines = [l.strip() for l in clean.splitlines() if l.strip()]
-    for delim in [",", "\t", ";"]:
+    pipe_heavy = sum("|" in l for l in lines) >= max(2, len(lines) // 2)
+    for delim in ([] if pipe_heavy else [",", "\t", ";"]):
         delim_lines = [l for l in lines if delim in l]
         if len(delim_lines) < 2:
             continue
@@ -689,19 +711,22 @@ def _parse_vision_response(raw: str) -> tuple[list, list, str]:
             logger.info(f"[Vision] CSV({delim!r}): {len(rows)} rows")
             return rows, headers, "Extracted from delimited text"
 
-    # 3. Pipe / markdown table
+    # 3. Pipe / markdown table (empty cells keep their position)
+    def _cells(line: str) -> list[str]:
+        return [c.strip() for c in line.strip().strip("|").split("|")]
+
     pipe_lines = [l.strip() for l in clean.splitlines() if "|" in l and l.strip()]
     if len(pipe_lines) >= 2:
-        headers = [h.strip() for h in pipe_lines[0].split("|") if h.strip()]
-        rows    = []
+        headers = [h or f"Column {i + 1}" for i, h in enumerate(_cells(pipe_lines[0]))]
+        rows = []
         for line in pipe_lines[1:]:
             if re.match(r'^[\|\s\-:]+$', line):
                 continue
-            vals = [v.strip() for v in line.split("|") if v.strip() != ""]
-            if vals and len(vals) >= 2:
-                while len(vals) < len(headers):
-                    vals.append("")
-                rows.append({h: _coerce(v) for h, v in zip(headers, vals[:len(headers)])})
+            vals = _cells(line)
+            if sum(1 for v in vals if v) < 2:
+                continue
+            vals += [""] * max(0, len(headers) - len(vals))
+            rows.append({h: _coerce(v) for h, v in zip(headers, vals[:len(headers)])})
         if rows:
             logger.info(f"[Vision] Pipe: {len(rows)} rows")
             return rows, headers, "Table"
@@ -738,18 +763,6 @@ def _parse_text_as_table(text: str) -> dict:
             row[h] = float(v) if '.' in v else int(v)
         rows.append(row)
     return {"headers": headers, "rows": rows}
-
-
-def _coerce(val: str):
-    if not isinstance(val, str):
-        return val
-    v = val.strip().replace(",", "")
-    if v.lstrip("-").isdigit():
-        return int(v)
-    try:
-        return float(v)
-    except (ValueError, TypeError):
-        return val
 
 
 # Singleton

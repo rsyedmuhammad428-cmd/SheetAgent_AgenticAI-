@@ -1,17 +1,20 @@
-import { fetchWithRetry } from '@/lib/utils';
 /**
- * sheet-agent.ts  — Backend API client for SheetAgent
+ * sheet-agent.ts — backend API client for SheetAgent.
  *
- * Matches backend/app/api/routes/{chat,upload,download,ws}.py exactly.
+ * All calls are authenticated with the saved Bearer token.
  *
- *   POST /api/chat/                    — { message, session_id, uploaded_file_path }
- *                                       → { text, intent, action, session_id }
- *   GET  /api/chat/history             — fetch user's private chat sessions (requires auth)
- *   POST /api/upload/                  — multipart file
- *                                       → { session_id, file_name, file_type, file_path, message }
- *   GET  /api/download/excel/:filename — streams .xlsx
- *   WS   /ws/:session_id               — live log + excel_ready events
+ *   POST   /api/chat/                    { message, session_id, uploaded_file_path, attached_file_name }
+ *                                         → { text, intent, action, session_id }
+ *   GET    /api/chat/history             user's chat sessions
+ *   GET    /api/chat/history/:id         messages of one session
+ *   GET    /api/chat/session/:id         remembered sheet preview / file / last Excel
+ *   DELETE /api/chat/history/:id
+ *   POST   /api/upload/                  multipart file → { file_path, file_name, ... }
+ *   GET    /api/download/excel/:filename streams the user's .xlsx
+ *   WS     /ws/:session_id               live progress logs + excel_ready events
  */
+import { fetchWithRetry } from "@/lib/utils";
+import { authHeaders } from "./auth";
 import { API_BASE, buildApiUrl, buildWebSocketUrl } from "./runtime-config";
 
 export { API_BASE };
@@ -25,17 +28,16 @@ export interface ClarifyOption {
   label: string;
   icon?: string;
   recommended?: boolean;
-  // HITL theme picker fields
-  header?: string;   // hex color for header preview swatch
-  row_alt?: string;  // hex color for alternating row preview
-  // HITL graph picker fields
-  desc?: string;     // short description
+  header?: string; // theme picker: header colour swatch
+  row_alt?: string; // theme picker: alternating row colour
+  desc?: string; // chart picker: short description
 }
 
 export interface SheetData {
   columns: string[];
-  rows: (string | number)[][];
+  rows: (string | number | null)[][];
   title?: string;
+  totalRows?: number;
 }
 
 export interface ChartData {
@@ -62,14 +64,30 @@ export interface ChatSession {
   updated_at: string;
 }
 
+interface SheetPreview {
+  title: string;
+  columns: string[];
+  rows: (string | number | null)[][];
+  total_rows: number;
+}
+
 export interface ChatAction {
-  trigger?: "download" | "clarify" | "quota_exceeded" | "approve_all" | "run_pipeline" | "hitl_theme" | "hitl_graph";
+  trigger?:
+    | "download"
+    | "clarify"
+    | "quota_exceeded"
+    | "approve_all"
+    | "run_pipeline"
+    | "hitl_theme"
+    | "hitl_graph";
   filename?: string;
   title?: string;
   download_url?: string;
   waiting_for?: string;
   options?: ClarifyOption[];
   attached_file_name?: string;
+  preview?: SheetPreview;
+  chart?: ChartData;
 }
 
 export interface ChatMessage {
@@ -87,14 +105,14 @@ export interface ChatMessage {
   attachedFileName?: string;
 }
 
-interface BackendChatResponse {
+export interface BackendChatResponse {
   text: string;
   intent: string;
   action: ChatAction;
   session_id?: string;
 }
 
-interface UploadResponse {
+export interface UploadResponse {
   session_id: string;
   file_name: string;
   file_type: string;
@@ -102,7 +120,41 @@ interface UploadResponse {
   message: string;
 }
 
-// ── Abort controller for Stop button ───────────────────────────────────────────
+export interface SessionState {
+  session_id: string;
+  file?: { name: string; rows: number } | null;
+  last_excel?: { filename: string; title: string } | null;
+  preview?: SheetPreview;
+  chart?: ChartData;
+}
+
+/** Error with the HTTP status, so callers can react to 401 (expired login). */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+async function ensureOk(res: Response, fallback: string): Promise<Response> {
+  if (res.ok) return res;
+  const body = await res.json().catch(() => ({}));
+  const detail = body.detail || body.message;
+  const message =
+    res.status === 401
+      ? "Your session has expired. Please sign in again."
+      : res.status === 413
+        ? detail || "That file is too large."
+        : res.status === 429
+          ? "Too many requests — please wait a moment."
+          : detail || `${fallback} (${res.status})`;
+  throw new ApiError(message, res.status);
+}
+
+// ── Abort controller for the Stop button ─────────────────────────────────────
 
 let _currentAbort: AbortController | null = null;
 
@@ -120,57 +172,32 @@ export async function sendMessage(
   attachedFileName?: string | null,
 ): Promise<BackendChatResponse> {
   _currentAbort = new AbortController();
-  
-  // Import auth helpers to get token
-  const { getToken } = await import('./auth');
-  const token = getToken();
-  
-  const headers: HeadersInit = { "Content-Type": "application/json" };
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
+  try {
+    const res = await fetchWithRetry(buildApiUrl("/api/chat/"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      signal: _currentAbort.signal,
+      body: JSON.stringify({
+        message,
+        session_id: sessionId ?? null,
+        uploaded_file_path: uploadedFilePath ?? null,
+        attached_file_name: attachedFileName ?? null,
+      }),
+    });
+    await ensureOk(res, "Server error");
+    return res.json();
+  } finally {
+    _currentAbort = null;
   }
-  
-  const res = await fetchWithRetry(buildApiUrl("/api/chat/"), {
-    method: "POST",
-    headers,
-    signal: _currentAbort.signal,
-    body: JSON.stringify({
-      message,
-      session_id: sessionId ?? null,
-      uploaded_file_path: uploadedFilePath ?? null,
-      attached_file_name: attachedFileName ?? null,
-    }),
-  });
-  _currentAbort = null;
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || err.message || `Server error ${res.status}`);
-  }
-  return res.json();
 }
 
-// ── Chat History (Secure) ─────────────────────────────────────────────────────
+// ── Chat history ─────────────────────────────────────────────────────────────
 
-export async function fetchChatHistory(token?: string): Promise<ChatSession[]> {
-  const headers: HeadersInit = { "Content-Type": "application/json" };
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
-  
-  const res = await fetchWithRetry(buildApiUrl("/api/chat/history"), {
-    method: "GET",
-    headers,
-  });
-  
-  if (!res.ok) {
-    if (res.status === 401) {
-      return [];
-    }
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || err.message || `Failed to fetch history: ${res.status}`);
-  }
-  
-  return res.json() as Promise<ChatSession[]>;
+export async function fetchChatHistory(): Promise<ChatSession[]> {
+  const res = await fetchWithRetry(buildApiUrl("/api/chat/history"), { headers: authHeaders() });
+  if (res.status === 401) return [];
+  await ensureOk(res, "Failed to fetch history");
+  return res.json();
 }
 
 export interface StoredMessage {
@@ -181,72 +208,68 @@ export interface StoredMessage {
   created_at: string;
 }
 
-export async function fetchChatMessages(
-  sessionId: string,
-  token?: string,
-): Promise<StoredMessage[]> {
-  const headers: HeadersInit = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
-
-  const res = await fetchWithRetry(buildApiUrl(`/api/chat/history/${sessionId}`), {
-    method: "GET",
-    headers,
-  });
-
-  if (!res.ok) {
-    if (res.status === 401) return [];
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || err.message || `Failed to fetch messages: ${res.status}`);
-  }
-  return res.json() as Promise<StoredMessage[]>;
+export async function fetchChatMessages(sessionId: string): Promise<StoredMessage[]> {
+  const res = await fetchWithRetry(
+    buildApiUrl(`/api/chat/history/${encodeURIComponent(sessionId)}`),
+    {
+      headers: authHeaders(),
+    },
+  );
+  await ensureOk(res, "Failed to fetch messages");
+  return res.json();
 }
 
-export async function deleteChatSession(
-  sessionId: string,
-  token?: string,
-): Promise<void> {
-  const headers: HeadersInit = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
-  const res = await fetchWithRetry(buildApiUrl(`/api/chat/history/${sessionId}`), {
-    method: "DELETE",
-    headers,
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || err.message || `Delete failed: ${res.status}`);
-  }
+export async function fetchSessionState(sessionId: string): Promise<SessionState> {
+  const res = await fetchWithRetry(
+    buildApiUrl(`/api/chat/session/${encodeURIComponent(sessionId)}`),
+    {
+      headers: authHeaders(),
+    },
+  );
+  await ensureOk(res, "Failed to load session");
+  return res.json();
 }
 
-// ── File upload ───────────────────────────────────────────────────────────────
+export async function deleteChatSession(sessionId: string): Promise<void> {
+  const res = await fetchWithRetry(
+    buildApiUrl(`/api/chat/history/${encodeURIComponent(sessionId)}`),
+    {
+      method: "DELETE",
+      headers: authHeaders(),
+    },
+  );
+  await ensureOk(res, "Delete failed");
+}
+
+// ── File upload / download ───────────────────────────────────────────────────
 
 export async function uploadFile(file: File): Promise<UploadResponse> {
   const form = new FormData();
   form.append("file", file);
   const res = await fetchWithRetry(buildApiUrl("/api/upload/"), {
     method: "POST",
+    headers: authHeaders(),
     body: form,
   });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Upload failed: ${res.status}`);
-  }
+  await ensureOk(res, "Upload failed");
   return res.json();
 }
 
-// ── Excel download ────────────────────────────────────────────────────────────
-
 export async function downloadExcel(filename: string): Promise<Blob> {
-  const res = await fetchWithRetry(buildApiUrl(`/api/download/excel/${filename}`));
-  if (!res.ok) {
-    if (res.status === 404) {
-      throw new Error("File has expired or was removed. Please generate a new one.");
-    }
-    throw new Error(`Download failed: ${res.status}`);
+  const res = await fetchWithRetry(
+    buildApiUrl(`/api/download/excel/${encodeURIComponent(filename)}`),
+    {
+      headers: authHeaders(),
+    },
+  );
+  if (res.status === 404) {
+    throw new ApiError("File has expired or was removed. Ask me to rebuild it.", 404);
   }
+  await ensureOk(res, "Download failed");
   return res.blob();
 }
 
-// ── WebSocket live logs ───────────────────────────────────────────────────────
+// ── WebSocket live logs ──────────────────────────────────────────────────────
 
 export type LogLevel = "info" | "warning" | "error" | "success";
 
@@ -272,13 +295,14 @@ export function connectWebSocket(sessionId: string, onEvent: WsCallback) {
   ws.onmessage = (e) => {
     if (e.data === "pong") return;
     try {
-      const payload = JSON.parse(e.data);
-      _wsCallback?.(payload);
+      _wsCallback?.(JSON.parse(e.data));
     } catch {
       // ignore malformed frames
     }
   };
-  ws.onclose = () => { _wsSocket = null; };
+  ws.onclose = () => {
+    _wsSocket = null;
+  };
   _wsSocket = ws;
   return ws;
 }
@@ -311,22 +335,14 @@ export function actionToMessageFields(action: ChatAction): Partial<ChatMessage> 
   return {};
 }
 
-// Client-side pasted-table detector (offline/demo fallback only)
-export function detectPastedTable(input: string): SheetData | null {
-  const lines = input
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length < 3) return null;
-  const split = (l: string) =>
-    l.split(/\t|,|\s{2,}|\s\|\s|\s-\s/).map((c) => c.trim()).filter(Boolean);
-  const rows  = lines.map(split);
-  const width = rows[0].length;
-  if (width < 2 || !rows.every((r) => r.length === width)) return null;
-  const hasHeader = rows[0].every((c) => isNaN(Number(c)));
-  const columns   = hasHeader ? rows[0] : rows[0].map((_, i) => `Column ${i + 1}`);
-  const body      = (hasHeader ? rows.slice(1) : rows).map((r) =>
-    r.map((c) => (isNaN(Number(c)) ? c : Number(c))),
-  );
-  return { columns, rows: body };
+/** Sheet + chart previews carried by a chat action or a session-state response. */
+export function previewFrom(src: { preview?: SheetPreview; chart?: ChartData } | undefined): {
+  sheet: SheetData | null;
+  charts: ChartData[];
+} {
+  const p = src?.preview;
+  return {
+    sheet: p ? { title: p.title, columns: p.columns, rows: p.rows, totalRows: p.total_rows } : null,
+    charts: src?.chart ? [src.chart] : [],
+  };
 }

@@ -43,13 +43,18 @@ services:
       - "8000:8000"
 
     environment:
+      - PORT=8000
       - GEMINI_API_KEY=${GEMINI_API_KEY}
-      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-1.5-flash}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - OPENROUTER_MODEL=${OPENROUTER_MODEL:-meta-llama/llama-3.1-8b-instruct}
+      - OPENROUTER_VISION_MODEL=${OPENROUTER_VISION_MODEL:-openai/gpt-4o-mini}
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-sheetagent}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-sheetagent}
       - REDIS_URL=redis://redis:6379/0
       - WORKSPACE_PATH=/app/workspace
-      - SECRET_KEY=${SECRET_KEY:-dev-secret-change-me}
-      - CORS_ORIGINS=["http://localhost","http://localhost:5173","http://localhost:80"]
+      # Required in production (the backend refuses to start without a strong key)
+      - SECRET_KEY=${SECRET_KEY:-}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost,http://localhost:5173}
       - ENVIRONMENT=${ENVIRONMENT:-production}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - SENTRY_DSN=${SENTRY_DSN:-}

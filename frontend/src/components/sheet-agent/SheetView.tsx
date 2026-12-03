@@ -4,9 +4,7 @@ export function SheetView({ sheet }: { sheet: SheetData }) {
   return (
     <div className="overflow-hidden rounded-xl border border-border bg-card">
       {sheet.title && (
-        <div className="border-b border-border px-4 py-2 text-sm font-semibold">
-          {sheet.title}
-        </div>
+        <div className="border-b border-border px-4 py-2 text-sm font-semibold">{sheet.title}</div>
       )}
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-sm">
@@ -35,6 +33,12 @@ export function SheetView({ sheet }: { sheet: SheetData }) {
           </tbody>
         </table>
       </div>
+      {sheet.totalRows !== undefined && sheet.totalRows > sheet.rows.length && (
+        <div className="border-t border-border px-4 py-2 text-xs text-muted-foreground">
+          Showing first {sheet.rows.length} of {sheet.totalRows} rows — download the Excel file for
+          all data.
+        </div>
+      )}
     </div>
   );
 }

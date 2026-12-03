@@ -51,46 +51,42 @@ def _cfg():
     return secret, expire_minutes, db_url
 
 # ── DB model ──────────────────────────────────────────────────────────────────
-def _get_base_and_engine():
-    from sqlalchemy.orm import DeclarativeBase
-    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+# The users table has its own metadata; it shares the app's engine and pool.
+from sqlalchemy.orm import DeclarativeBase
 
-    class Base(DeclarativeBase):
-        pass
 
-    class User(Base):
-        __tablename__ = "users"
-        id         = Column(String(36), primary_key=True)
-        email      = Column(String(255), unique=True, nullable=False, index=True)
-        full_name  = Column(String(255), nullable=False)
-        hashed_pw  = Column(String(255), nullable=False)
-        created_at = Column(DateTime(timezone=True),
-                            default=lambda: datetime.now(timezone.utc))
+class _AuthBase(DeclarativeBase):
+    pass
 
-    _, _, db_url = _cfg()
-    kwargs = {"echo": False}
-    if "postgresql" in db_url:
-        kwargs.update({
-            "pool_pre_ping": True,
-            "pool_recycle": 300,
-            "pool_timeout": 30,
-        })
-    engine  = create_async_engine(db_url, **kwargs)
-    session = async_sessionmaker(engine, expire_on_commit=False)
-    return Base, User, engine, session
 
-_BASE, _User, _engine, _Session = None, None, None, None
+class _User(_AuthBase):
+    __tablename__ = "users"
+    id         = Column(String(36), primary_key=True)
+    email      = Column(String(255), unique=True, nullable=False, index=True)
+    full_name  = Column(String(255), nullable=False)
+    hashed_pw  = Column(String(255), nullable=False)
+    created_at = Column(DateTime(timezone=True),
+                        default=lambda: datetime.now(timezone.utc))
+
+
+_tables_ready = False
+
 
 async def _init_db():
-    global _BASE, _User, _engine, _Session
-    if _engine is None:
-        _BASE, _User, _engine, _Session = _get_base_and_engine()
-    async with _engine.begin() as conn:
-        await conn.run_sync(_BASE.metadata.create_all)
+    """Create the users table once per process (not on every request)."""
+    global _tables_ready
+    if _tables_ready:
+        return
+    from app.models.database import engine
+    async with engine.begin() as conn:
+        await conn.run_sync(_AuthBase.metadata.create_all)
+    _tables_ready = True
+
 
 async def _get_db() -> AsyncSession:
     await _init_db()
-    async with _Session() as s:
+    from app.models.database import AsyncSessionLocal
+    async with AsyncSessionLocal() as s:
         yield s
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

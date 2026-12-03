@@ -245,6 +245,7 @@ async def generate_excel(
     real_data: list | str | None = None,
     theme: dict | None = None,
     graph_type: str | None = None,
+    output_dir: Path | None = None,
 ) -> Path:
     """
     Generate a professional Excel file.
@@ -364,7 +365,8 @@ async def generate_excel(
         wb.active = wb["Summary"]
 
     # Save
-    excels_dir = workspace_service.get_excels()
+    excels_dir = output_dir or workspace_service.get_excels()
+    excels_dir.mkdir(parents=True, exist_ok=True)
     ts         = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     raw_title  = design.get("title", "Workbook")
     safe_title = "".join(c for c in raw_title if c.isalnum() or c in " _-")[:45].strip().replace(" ", "_")
@@ -835,7 +837,7 @@ def _build_charts_sheet(wb: Workbook, design: dict, charts: list):
         max_data_row = data_start
         for r in range(src.max_row, data_start - 1, -1):
             cell_val = str(src.cell(r, 1).value or "").strip().upper()
-            if cell_val and cell_val not in ("TOTAL / SUMMARY", "TOTAL", "SUMMARY", "GRAND TOTAL"):
+            if cell_val and cell_val not in ("TOTAL / SUMMARY", "TOTAL", "SUMMARY", "GRAND TOTAL", "AVERAGE"):
                 max_data_row = r
                 break
 
@@ -878,7 +880,7 @@ def _build_charts_sheet(wb: Workbook, design: dict, charts: list):
             
             total_row = max_data_row + 1
             cell_val = str(src.cell(total_row, 1).value or "").strip().upper()
-            if cell_val in ("TOTAL / SUMMARY", "TOTAL", "SUMMARY", "GRAND TOTAL"):
+            if cell_val in ("TOTAL / SUMMARY", "TOTAL", "SUMMARY", "GRAND TOTAL", "AVERAGE"):
                 val_row = total_row
             else:
                 val_row = max_data_row
@@ -1002,7 +1004,7 @@ def _apply_conditional_format(ws, rule: dict):
         # Walk back to find last non-empty row that isn't TOTAL/SUMMARY
         for r in range(ws.max_row, data_start - 1, -1):
             cell_val = str(ws.cell(r, 1).value or "").strip().upper()
-            if cell_val and cell_val not in ("TOTAL / SUMMARY", "TOTAL", "SUMMARY", "GRAND TOTAL"):
+            if cell_val and cell_val not in ("TOTAL / SUMMARY", "TOTAL", "SUMMARY", "GRAND TOTAL", "AVERAGE"):
                 last_data_row = r
                 break
 

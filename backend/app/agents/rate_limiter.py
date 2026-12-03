@@ -3,7 +3,7 @@ SheetAgent AI — rate_limiter.py
 
 Automatic retry with backoff for Gemini RPM (requests-per-minute) errors.
 
-FREE TIER LIMITS (gemini-1.5-flash / gemini-2.5-flash):
+FREE TIER LIMITS (Gemini flash models):
   - 5–15 RPM (requests per minute)
   - 1500 RPD (requests per day)
 

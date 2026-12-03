@@ -13,11 +13,12 @@ services:
     environment:
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - DATABASE_URL=sqlite+aiosqlite:///./sheetagent.db
-      - REDIS_URL=redis://localhost:6379/0
+      - REDIS_URL=
       - WORKSPACE_PATH=/app/workspace
       - ENVIRONMENT=development
+      - SECRET_KEY=${SECRET_KEY:-dev-only-insecure-secret}
       - LOG_LEVEL=DEBUG
-      - CORS_ORIGINS=["http://localhost:5173","http://localhost:3000","http://frontend"]
+      - CORS_ORIGINS=http://localhost:5173,http://localhost:3000,http://frontend
     volumes:
       - ./backend:/app
       - ./workspace:/app/workspace

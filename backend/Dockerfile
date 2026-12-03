@@ -53,9 +53,12 @@ USER sheetagent
 # Model will download on first use instead
 # RUN python -c "import easyocr; easyocr.Reader(['en'], gpu=False, verbose=False)" || true
 
-EXPOSE 7860
+# PORT defaults to 7860 (Hugging Face Spaces); docker-compose sets 8000.
+# WEB_CONCURRENCY > 1 is safe: chat memory lives in the database/Redis.
+ENV PORT=7860 WEB_CONCURRENCY=1
+EXPOSE 7860 8000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD curl -f http://localhost:7860/health || exit 1
+    CMD curl -f http://localhost:${PORT}/health || exit 1
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7860", "--workers", "1"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --workers ${WEB_CONCURRENCY}"]

@@ -1,66 +1,76 @@
 """
-Phase 6 — Gemini Service
-Robust JSON extraction with retry logic.
-Handles all response formats Gemini returns.
+LLM service used by all agents (named for history; it fails over to
+OpenRouter through llm_controller).
+
+- analyze():       plain text completion
+- analyze_json():  JSON completion (Gemini JSON mode + tolerant parser)
+- vision():        image + prompt -> text
+- vision_json():   image + prompt -> parsed JSON
 """
 import json
-import re
 import logging
-import asyncio
-from typing import Optional
-from app.config import settings
+import re
+from typing import Optional, Sequence
+
+from app.services.llm_failover import ImagePart, llm_controller
 
 logger = logging.getLogger(__name__)
 
 
-from app.services.llm_failover import llm_controller
+class LLMProviderError(Exception):
+    """Raised when every configured provider failed."""
+
 
 class GeminiService:
-    def __init__(self):
-        self._ready = True
-
     @property
     def ready(self) -> bool:
-        return self._ready
+        return True
 
-    async def analyze(self, prompt: str, context: str = "") -> str:
+    async def _generate(
+        self,
+        prompt: str,
+        *,
+        images: Optional[Sequence[ImagePart]] = None,
+        json_mode: bool = False,
+        system: Optional[str] = None,
+    ) -> str:
+        result = await llm_controller.generate(
+            prompt, images=images, json_mode=json_mode, system=system
+        )
+        if result.get("status") == "success":
+            return result.get("text", "")
+        raise LLMProviderError(f"Failover error: {result.get('message', result)}")
+
+    async def analyze(self, prompt: str, context: str = "", *, system: Optional[str] = None) -> str:
         full = f"{context}\n\n{prompt}" if context else prompt
-        try:
-            result = await llm_controller.generate(full)
-            if result.get("status") == "success":
-                return result.get("text", "")
-            else:
-                raise Exception(f"Failover error: {result}")
-        except Exception as e:
-            logger.error(f"Gemini analyze: {e}")
-            raise
+        return await self._generate(full, system=system)
 
-    async def analyze_json(self, prompt: str, context: str = "") -> dict | list:
-        """
-        Call Gemini and extract valid JSON from response.
-        Tries 3 times with increasing instruction clarity.
-        """
+    async def analyze_json(
+        self, prompt: str, context: str = "", *, system: Optional[str] = None
+    ) -> dict | list:
+        """JSON completion. One retry with a stricter instruction if parsing fails."""
+        full = f"{context}\n\n{prompt}" if context else prompt
         attempts = [
-            prompt + "\n\nCRITICAL: Return ONLY valid JSON. Start with { or [. No markdown. No explanation.",
-            "Return ONLY a JSON object or array. Start immediately with { or [.\n\n" + prompt,
-            prompt + "\n\nJSON ONLY. No text before or after. No ```json blocks.",
+            full + "\n\nReturn ONLY valid JSON. No markdown, no explanation.",
+            "Your previous answer was not valid JSON. Respond with JSON only, "
+            "starting with { or [.\n\n" + full,
         ]
-
-        last_error = None
-        for i, attempt_prompt in enumerate(attempts):
+        last_error: Exception | None = None
+        for i, attempt in enumerate(attempts):
+            raw = await self._generate(attempt, json_mode=True, system=system)
             try:
-                raw = await self.analyze(attempt_prompt, context)
-                result = self._extract_json(raw)
-                if i > 0:
-                    logger.info(f"JSON succeeded on attempt {i+1}")
-                return result
-            except Exception as e:
+                return self._extract_json(raw)
+            except ValueError as e:
                 last_error = e
-                logger.warning(f"JSON attempt {i+1}/3 failed: {e}")
-                if i < 2:
-                    await asyncio.sleep(0.5)
+                logger.warning("JSON parse failed (attempt %d/%d): %s", i + 1, len(attempts), e)
+        raise ValueError(f"JSON extraction failed after {len(attempts)} attempts: {last_error}")
 
-        raise ValueError(f"JSON extraction failed after 3 attempts: {last_error}")
+    async def vision(self, prompt: str, images: Sequence[ImagePart]) -> str:
+        return await self._generate(prompt, images=images)
+
+    async def vision_json(self, prompt: str, images: Sequence[ImagePart]) -> dict | list:
+        raw = await self._generate(prompt, images=images, json_mode=True)
+        return self._extract_json(raw)
 
     def _extract_json(self, raw: str) -> dict | list:
         """Extract JSON from any Gemini response format."""

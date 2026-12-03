@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import Optional
 import shutil
@@ -12,9 +13,27 @@ class WorkspaceService:
     def _safe_path(self, *parts: str) -> Path:
         base = settings.workspace_path.resolve()
         path = (base / Path(*parts)).resolve()
-        if not str(path).startswith(str(base)):
+        if path != base and base not in path.parents:
             raise PermissionError(f"Access denied: path outside workspace")
         return path
+
+    def user_dir(self, kind: str, user_id: Optional[str]) -> Path:
+        """Per-user folder, e.g. incoming/<user_id>. Created on demand."""
+        if kind not in ("incoming", "excels"):
+            raise ValueError(f"Unknown user folder kind: {kind}")
+        uid = user_id or "anonymous"
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", uid):
+            raise PermissionError("Invalid user id")
+        path = self._safe_path(kind, uid)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def is_inside(self, path: Path, folder: Path) -> bool:
+        try:
+            path.resolve().relative_to(folder.resolve())
+            return True
+        except ValueError:
+            return False
 
     def get_incoming(self) -> Path:  return self._safe_path("incoming")
     def get_processing(self) -> Path: return self._safe_path("processing")

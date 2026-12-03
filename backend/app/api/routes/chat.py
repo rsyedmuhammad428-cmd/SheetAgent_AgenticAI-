@@ -1,119 +1,35 @@
 """
-Phase 6 — Chat Route with Auth & History
+Chat routes (authenticated; every session belongs to one user).
 
-Fix for duplicate responses:
-- Route calls handle_message exactly ONCE
-- No background tasks that also call handle_message
-- Returns single ChatResponse
-
-New secure endpoints:
-- POST /api/chat/          — Send message (requires auth, links to user_id)
-- GET  /api/chat/history  — Fetch user's private chat sessions (requires auth)
+POST   /api/chat/                         send a message
+GET    /api/chat/history                  the user's chat sessions
+GET    /api/chat/history/{session_id}     messages of one session
+GET    /api/chat/session/{session_id}     current sheet preview / file / last Excel
+DELETE /api/chat/history/{session_id}     delete a session, its messages and memory
 """
-from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel
-from typing import Any, Optional
-from datetime import datetime, timezone, timedelta
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
 
-from sqlalchemy import asc, desc, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import asc, delete as sa_delete, desc, func, select
+
+from app.api.deps import current_user_id
+from app.config import settings
+from app.models.database import AsyncSessionLocal, ChatMessageRecord, ChatSession
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-bearer = HTTPBearer(auto_error=False)
-
-
-def _iso(dt: Optional[datetime]) -> str:
-    return (dt or datetime.now(timezone.utc)).isoformat()
-
-
-def _get_user_id_from_creds(creds: HTTPAuthorizationCredentials) -> Optional[str]:
-    from app.api.routes.auth import _decode_token
-
-    payload = _decode_token(creds.credentials)
-    return payload.get("sub")
-
-
-async def _persist_chat_history(
-    *,
-    user_id: str,
-    session_id: str,
-    user_message: str,
-    assistant_text: str,
-    user_action: Optional[dict[str, Any]] = None,
-    assistant_action: Optional[dict[str, Any]] = None,
-) -> None:
-    from app.models.database import ChatMessageRecord, ChatSession, AsyncSessionLocal
-
-    now_user = datetime.now(timezone.utc)
-    now_assistant = now_user + timedelta(milliseconds=1)
-
-    async with AsyncSessionLocal() as db:
-        session_result = await db.execute(
-            select(ChatSession).where(ChatSession.id == session_id)
-        )
-        chat_session = session_result.scalar_one_or_none()
-
-        if chat_session is None:
-            chat_session = ChatSession(
-                id=session_id,
-                user_id=user_id,
-                title=user_message[:100] if user_message else "New Chat",
-                message_count="0",
-                created_at=now_user,
-                updated_at=now_assistant,
-            )
-            db.add(chat_session)
-        elif chat_session.user_id != user_id:
-            logger.warning(
-                "Skipping history persist for session %s: owner mismatch", session_id
-            )
-            return
-        elif (not chat_session.title or chat_session.title == "New Chat") and user_message:
-            chat_session.title = user_message[:100]
-
-        db.add(
-            ChatMessageRecord(
-                id=str(uuid.uuid4()),
-                session_id=session_id,
-                role="user",
-                text=user_message,
-                action_json=user_action or {},
-                created_at=now_user,
-            )
-        )
-        db.add(
-            ChatMessageRecord(
-                id=str(uuid.uuid4()),
-                session_id=session_id,
-                role="assistant",
-                text=assistant_text,
-                action_json=assistant_action or {},
-                created_at=now_assistant,
-            )
-        )
-
-        await db.flush()
-
-        count_result = await db.execute(
-            select(func.count())
-            .select_from(ChatMessageRecord)
-            .where(ChatMessageRecord.session_id == session_id)
-        )
-        total_messages = count_result.scalar_one()
-        chat_session.message_count = str(total_messages)
-        chat_session.updated_at = now_assistant
-        await db.commit()
 
 
 class ChatRequest(BaseModel):
-    message: str
-    session_id: Optional[str] = None
+    message: str = Field(default="", max_length=200_000)
+    session_id: Optional[str] = Field(default=None, max_length=100)
     uploaded_file_path: Optional[str] = None
-    attached_file_name: Optional[str] = None
+    attached_file_name: Optional[str] = Field(default=None, max_length=255)
 
 
 class ChatResponse(BaseModel):
@@ -139,237 +55,199 @@ class StoredMessageOut(BaseModel):
     created_at: str
 
 
-# ── Auth dependencies ─────────────────────────────────────────────────────────
+def _iso(dt: Optional[datetime]) -> str:
+    return (dt or datetime.now(timezone.utc)).isoformat()
+
+
+async def _owned_session(db, session_id: str, user_id: str) -> Optional[ChatSession]:
+    session = (await db.execute(
+        select(ChatSession).where(ChatSession.id == session_id))).scalar_one_or_none()
+    if session is not None and session.user_id != user_id:
+        raise HTTPException(403, "Not authorized for this session")
+    return session
+
+
+def _resolve_upload(path: Optional[str], name: Optional[str], user_id: str):
+    """Accept only files inside the caller's own upload folder."""
+    if not path:
+        return None
+    from app.services.conversation_store import ActiveFile
+    from app.services.workspace_service import workspace_service
+
+    user_dir = workspace_service.user_dir("incoming", user_id)
+    p = Path(path)
+    if not workspace_service.is_inside(p, user_dir) or not p.resolve().is_file():
+        raise HTTPException(403, "Uploaded file not found for this user. Please upload it again.")
+    p = p.resolve()
+    display = name or (p.name.split("_", 1)[1] if "_" in p.name else p.name)
+    return ActiveFile(path=str(p), name=display, file_type=p.suffix.lower().lstrip("."))
+
+
+async def _load_state(session_id: str, user_id: str):
+    """Session memory; rebuilt from stored messages for chats created before it existed."""
+    from app.services.conversation_store import ChatState, conversation_store
+
+    state = await conversation_store.load(session_id)
+    if state is not None:
+        if state.user_id and state.user_id != user_id:
+            raise HTTPException(403, "Not authorized for this session")
+        return state
+    state = ChatState(session_id=session_id, user_id=user_id)
+    async with AsyncSessionLocal() as db:
+        if await _owned_session(db, session_id, user_id):
+            msgs = (await db.execute(
+                select(ChatMessageRecord).where(ChatMessageRecord.session_id == session_id)
+                .order_by(asc(ChatMessageRecord.created_at)))).scalars().all()
+            for m in msgs[-40:]:
+                if m.role in ("user", "assistant") and not m.text.startswith("__choice:"):
+                    state.add_turn(m.role, m.text)
+    return state
+
+
+async def _persist_messages(
+    *, user_id: str, session_id: str, user_message: str, assistant_text: str,
+    user_action: dict, assistant_action: dict,
+) -> None:
+    now_user = datetime.now(timezone.utc)
+    now_assistant = now_user + timedelta(milliseconds=1)
+    # Don't store big preview payloads in every message row.
+    assistant_action = {k: v for k, v in assistant_action.items() if k not in ("preview", "chart")}
+
+    async with AsyncSessionLocal() as db:
+        chat_session = await _owned_session(db, session_id, user_id)
+        title = (user_message.splitlines()[0] if user_message else "New Chat")[:100] or "New Chat"
+        if chat_session is None:
+            chat_session = ChatSession(id=session_id, user_id=user_id, title=title,
+                                       message_count="0", created_at=now_user, updated_at=now_assistant)
+            db.add(chat_session)
+        elif (not chat_session.title or chat_session.title == "New Chat") and user_message:
+            chat_session.title = title
+
+        db.add(ChatMessageRecord(id=str(uuid.uuid4()), session_id=session_id, role="user",
+                                 text=user_message, action_json=user_action, created_at=now_user))
+        db.add(ChatMessageRecord(id=str(uuid.uuid4()), session_id=session_id, role="assistant",
+                                 text=assistant_text, action_json=assistant_action,
+                                 created_at=now_assistant))
+        await db.flush()
+        total = (await db.execute(select(func.count()).select_from(ChatMessageRecord)
+                                  .where(ChatMessageRecord.session_id == session_id))).scalar_one()
+        chat_session.message_count = str(total)
+        chat_session.updated_at = now_assistant
+        await db.commit()
+
+
+def _error_text(e: Exception) -> tuple[str, str, dict]:
+    from app.agents.quota_helper import get_quota_reset_message, is_provider_error, is_quota_error
+
+    if is_quota_error(e):
+        return get_quota_reset_message(e), "error", {"trigger": "quota_exceeded"}
+    if is_provider_error(e):
+        return ("⚠️ The AI service is unavailable right now. Please try again in a minute."
+                + ("" if settings.is_production else f"\n\n`{e}`")), "error", {}
+    detail = "" if settings.is_production else f"\n\n`{type(e).__name__}: {e}`"
+    return f"❌ Something went wrong while handling that request.{detail}", "error", {}
 
 
 @router.post("/", response_model=ChatResponse)
-async def chat(
-    body: ChatRequest,
-    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
-):
-    """
-    Send a chat message. Links to current user's session via user_id (if authenticated).
-    Falls back to anonymous if not authenticated.
-    """
-    current_user_id = None
-    
-    # Try to authenticate if token provided
-    if creds:
-        try:
-            from app.api.routes.auth import _decode_token
-            payload = _decode_token(creds.credentials)
-            current_user_id = payload.get("sub")
-        except Exception as e:
-            logger.debug(f"Auth decode failed: {e}")
+async def chat(body: ChatRequest, user_id: str = Depends(current_user_id)):
+    from app.agents.chat_agent import handle_message
+    from app.services.conversation_store import conversation_store
 
-    state = None
-    if body.session_id:
-        try:
-            from app.services.session_store import session_store
-            from app.models.state import AgentState
-            data = await session_store.get(body.session_id)
-            if data:
-                state = AgentState(**data)
-        except Exception as e:
-            logger.warning(f"Session load: {e}")
+    session_id = body.session_id or f"chat-{uuid.uuid4()}"
+    uploaded = _resolve_upload(body.uploaded_file_path, body.attached_file_name, user_id)
+    state = await _load_state(session_id, user_id)
+    state.user_id = user_id
 
-    new_session_id = body.session_id or f"chat-{uuid.uuid4()}"
-    
     try:
-        from app.agents.chat_agent import handle_message
-        response = await handle_message(
-            message=body.message,
-            state=state,
-            session_id=new_session_id,
-            uploaded_file_path=body.uploaded_file_path,
-        )
-
-        intent_str = response.intent.value if hasattr(response.intent, "value") else str(response.intent)
-
-        if current_user_id:
-            try:
-                await _persist_chat_history(
-                    user_id=current_user_id,
-                    session_id=new_session_id,
-                    user_message=body.message,
-                    assistant_text=response.text,
-                    user_action={
-                        "attached_file_name": body.attached_file_name
-                    } if body.attached_file_name else {},
-                    assistant_action=response.action,
-                )
-            except Exception as e:
-                logger.warning(f"Failed to persist chat history: {e}")
-
-        return ChatResponse(
-            text=response.text,
-            intent=intent_str,
-            action=response.action or {},
-            session_id=new_session_id,
-        )
-
+        response = await handle_message(body.message, state, uploaded_file=uploaded)
+        text, intent, action = response.text, response.intent, response.action
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Chat error: {e}", exc_info=True)
-        return ChatResponse(
-            text=(
-                f"Error: {str(e)}\n\n"
-                "Please make sure **GEMINI_API_KEY** is set in your `.env` file.\n"
-                "Then run: `docker-compose restart backend`"
-            ),
-            intent="error",
-            action={},
-            session_id=new_session_id,
-        )
+        logger.error("Chat error (session %s): %s", session_id, e, exc_info=True)
+        text, intent, action = _error_text(e)
+
+    # Picker clicks (__choice:...) are stored but are not conversation turns.
+    if not body.message.startswith("__choice:"):
+        state.add_turn("user", body.message or f"(attached {uploaded.name if uploaded else 'file'})")
+    state.add_turn("assistant", text)
+
+    try:
+        await conversation_store.save(state)
+    except Exception as e:  # memory loss is bad but must not hide the answer
+        logger.error("Failed to save session state %s: %s", session_id, e, exc_info=True)
+    try:
+        await _persist_messages(
+            user_id=user_id, session_id=session_id, user_message=body.message,
+            assistant_text=text,
+            user_action={"attached_file_name": body.attached_file_name} if body.attached_file_name else {},
+            assistant_action=action)
+    except Exception as e:
+        logger.warning("Failed to persist chat history: %s", e)
+
+    return ChatResponse(text=text, intent=intent, action=action, session_id=session_id)
 
 
 @router.get("/history", response_model=list[ChatSessionOut])
-async def get_chat_history(
-    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
-    db: AsyncSession = Depends(lambda: None),
-):
-    """
-    Get current user's private chat history.
-    Only returns sessions where user_id = current_user.id, sorted by newest first.
-    Requires authentication.
-    """
-    if not creds:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
-    
-    # Decode token and get user
-    try:
-        from app.api.routes.auth import _decode_token, _get_db
-        from sqlalchemy import select
-        
-        payload = _decode_token(creds.credentials)
-        user_id = payload.get("sub")
-        
-        if not user_id:
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
-        
-        # Get database session
-        async for session in _get_db():
-            from app.models.database import ChatSession
-            
-            # Query sessions for this user
-            result = await session.execute(
-                select(ChatSession)
-                .where(ChatSession.user_id == user_id)
-                .order_by(desc(ChatSession.updated_at), desc(ChatSession.created_at))
-            )
-            sessions = result.scalars().all()
-            
-            return [
-                ChatSessionOut(
-                    id=s.id,
-                    title=s.title,
-                    message_count=s.message_count,
-                    created_at=_iso(s.created_at),
-                    updated_at=_iso(s.updated_at),
-                )
-                for s in sessions
-            ]
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Failed to fetch chat history: {e}")
-        raise HTTPException(500, f"Failed to fetch history: {str(e)}")
+async def get_chat_history(user_id: str = Depends(current_user_id)):
+    async with AsyncSessionLocal() as db:
+        sessions = (await db.execute(
+            select(ChatSession).where(ChatSession.user_id == user_id)
+            .order_by(desc(ChatSession.updated_at), desc(ChatSession.created_at)))).scalars().all()
+    return [ChatSessionOut(id=s.id, title=s.title, message_count=s.message_count,
+                           created_at=_iso(s.created_at), updated_at=_iso(s.updated_at))
+            for s in sessions]
 
 
 @router.get("/history/{session_id}", response_model=list[StoredMessageOut])
-async def get_chat_messages(
-    session_id: str,
-    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
-):
-    """Get all stored messages for a chat session — owner only."""
-    if not creds:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
+async def get_chat_messages(session_id: str, user_id: str = Depends(current_user_id)):
+    async with AsyncSessionLocal() as db:
+        if not await _owned_session(db, session_id, user_id):
+            raise HTTPException(404, "Chat session not found")
+        messages = (await db.execute(
+            select(ChatMessageRecord).where(ChatMessageRecord.session_id == session_id)
+            .order_by(asc(ChatMessageRecord.created_at), asc(ChatMessageRecord.id)))).scalars().all()
+    return [StoredMessageOut(id=m.id, role=m.role, text=m.text, action=m.action_json or {},
+                             created_at=_iso(m.created_at))
+            for m in messages if not m.text.startswith("__choice:")]
 
-    user_id = _get_user_id_from_creds(creds)
-    if not user_id:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
 
-    try:
-        from app.models.database import ChatMessageRecord, ChatSession, AsyncSessionLocal
+@router.get("/session/{session_id}")
+async def get_session_state(session_id: str, user_id: str = Depends(current_user_id)):
+    """What the session remembers: active sheet preview, file and last Excel."""
+    from app.agents.chat_agent import workbook_preview
+    from app.services.conversation_store import conversation_store
 
-        async with AsyncSessionLocal() as db:
-            session_result = await db.execute(
-                select(ChatSession).where(ChatSession.id == session_id)
-            )
-            session = session_result.scalar_one_or_none()
-            if not session:
-                raise HTTPException(404, "Chat session not found")
-            if session.user_id != user_id:
-                raise HTTPException(403, "Not authorized to view this session")
-
-            messages_result = await db.execute(
-                select(ChatMessageRecord)
-                .where(ChatMessageRecord.session_id == session_id)
-                .order_by(asc(ChatMessageRecord.created_at), asc(ChatMessageRecord.id))
-            )
-            messages = messages_result.scalars().all()
-
-            return [
-                StoredMessageOut(
-                    id=message.id,
-                    role=message.role,
-                    text=message.text,
-                    action=message.action_json or {},
-                    created_at=_iso(message.created_at),
-                )
-                for message in messages
-            ]
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Failed to fetch chat messages: {e}")
-        raise HTTPException(500, f"Failed to fetch chat messages: {str(e)}")
+    state = await conversation_store.load(session_id)
+    if state is None:
+        return {"session_id": session_id}
+    if state.user_id and state.user_id != user_id:
+        raise HTTPException(403, "Not authorized for this session")
+    return {
+        "session_id": session_id,
+        "file": {"name": state.active_file.name, "rows": state.active_file.row_count}
+        if state.active_file else None,
+        "last_excel": state.last_excel,
+        "preferences": {k: v for k, v in state.preferences.items() if not k.startswith("_")},
+        **workbook_preview(state.workbook),
+    }
 
 
 @router.delete("/history/{session_id}")
-async def delete_chat_session(
-    session_id: str,
-    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
-):
-    """Delete a chat session and all its messages — owner only."""
-    if not creds:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
+async def delete_chat_session(session_id: str, user_id: str = Depends(current_user_id)):
+    from app.services.conversation_store import conversation_store
 
-    user_id = _get_user_id_from_creds(creds)
-    if not user_id:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
-
-    try:
-        from app.models.database import ChatSession, ChatMessageRecord, AsyncSessionLocal
-        from sqlalchemy import delete as sa_delete
-        async with AsyncSessionLocal() as db:
-            sess_result = await db.execute(
-                select(ChatSession).where(ChatSession.id == session_id)
-            )
-            session = sess_result.scalar_one_or_none()
-            if not session:
-                raise HTTPException(404, "Chat session not found")
-            if session.user_id != user_id:
-                raise HTTPException(403, "Not authorized to delete this session")
-
-            await db.execute(
-                sa_delete(ChatMessageRecord).where(
-                    ChatMessageRecord.session_id == session_id
-                )
-            )
-            await db.execute(
-                sa_delete(ChatSession).where(ChatSession.id == session_id)
-            )
-            await db.commit()
-            logger.info(f"[ChatHistory] Deleted session {session_id}")
-            return {"message": "Session deleted"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Failed to delete session: {e}")
-        raise HTTPException(500, f"Failed to delete session: {str(e)}")
+    async with AsyncSessionLocal() as db:
+        if not await _owned_session(db, session_id, user_id):
+            raise HTTPException(404, "Chat session not found")
+        await db.execute(sa_delete(ChatMessageRecord).where(ChatMessageRecord.session_id == session_id))
+        await db.execute(sa_delete(ChatSession).where(ChatSession.id == session_id))
+        await db.commit()
+    await conversation_store.delete(session_id)
+    logger.info("[ChatHistory] Deleted session %s", session_id)
+    return {"message": "Session deleted"}
 
 
 @router.get("/health")
 async def health():
-    return {"status": "ok", "route": "chat", "phase": 6}
+    return {"status": "ok", "route": "chat"}

@@ -1,297 +1,286 @@
+"""
+LLM provider failover: Gemini (primary) → OpenRouter (fallback).
+
+- One shared httpx.AsyncClient (connection reuse; closed on app shutdown).
+- Text and vision: pass `images=[(bytes, mime_type), ...]`.
+- `json_mode=True` asks Gemini for application/json output.
+- Per provider: retries 429 / 5xx / timeouts with short backoff, then fails
+  over. 400/401/403/404 fail over immediately (bad key, model or request).
+- A simple circuit breaker skips a provider for a cooldown after repeated
+  failures, so a dead provider does not add latency to every request.
+
+`generate()` returns a dict: {"status": "success", "text", "provider"} or
+{"status": "error", "message", "codes"}. The error message only contains
+"429" when every provider tried was rate-limited, so quota_helper shows the
+quota message only when it is actually a quota problem.
+"""
+from __future__ import annotations
+
 import asyncio
-import httpx
+import base64
 import logging
-from typing import Dict, Any
+import time
+from dataclasses import dataclass, field
+from typing import Any, Optional, Sequence
+
+import httpx
+
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+ImagePart = tuple[bytes, str]  # (raw bytes, mime type)
+
+_RETRYABLE = {408, 429, 500, 502, 503, 504}
+_MAX_BACKOFF = 8.0
+
+
+def _clean(value: Optional[str]) -> str:
+    if value is None:
+        return ""
+    cleaned = str(value).strip()
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"`", "'", '"'}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def _is_configured(value: str) -> bool:
+    return bool(value and value.lower() not in {"missing", "none", "null", "undefined"})
+
+
+@dataclass
+class _Breaker:
+    threshold: int = 3
+    cooldown: float = 120.0
+    failures: int = 0
+    tripped_at: float = 0.0
+
+    def allow(self) -> bool:
+        if self.failures < self.threshold:
+            return True
+        if time.monotonic() - self.tripped_at > self.cooldown:
+            self.failures = 0
+            return True
+        return False
+
+    def ok(self) -> None:
+        self.failures = 0
+
+    def fail(self) -> None:
+        self.failures += 1
+        if self.failures >= self.threshold:
+            self.tripped_at = time.monotonic()
+
+
+@dataclass
+class _Attempt:
+    provider: str
+    status: Optional[int]
+    detail: str = ""
+
+
+class _ProviderFailure(Exception):
+    def __init__(self, status: Optional[int], detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+@dataclass
 class LLMFailoverController:
-    """
-    Resilient API Middleware Controller
-    Provides bidirectional failover between Provider A (Gemini) and Provider B (OpenRouter).
-    """
+    gemini_key: str = field(default_factory=lambda: _clean(settings.gemini_api_key))
+    gemini_model: str = field(default_factory=lambda: _clean(settings.gemini_model))
+    openrouter_key: str = field(default_factory=lambda: _clean(settings.openrouter_api_key))
+    openrouter_model: str = field(default_factory=lambda: _clean(settings.openrouter_model))
+    openrouter_vision_model: str = field(
+        default_factory=lambda: _clean(settings.openrouter_vision_model)
+    )
 
-    # Circuit breaker: skip a provider after N consecutive failures for a cooldown
-    _CB_THRESHOLD = 3        # failures before tripping
-    _CB_COOLDOWN  = 300      # seconds to skip the tripped provider
+    def __post_init__(self) -> None:
+        self._client: Optional[httpx.AsyncClient] = None
+        self._breakers = {"gemini": _Breaker(), "openrouter": _Breaker()}
 
-    def __init__(self):
-        self.gemini_key = self._clean_setting(settings.gemini_api_key)
-        self.gemini_model = self._clean_setting(settings.gemini_model)
+    # ── HTTP client ──────────────────────────────────────────────────────────
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(settings.llm_timeout_seconds, connect=10.0),
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+        return self._client
 
-        self.openrouter_key = self._clean_setting(settings.openrouter_api_key)
-        self.openrouter_model = self._clean_setting(settings.openrouter_model)
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
-        # Circuit breaker state
-        self._gemini_failures: int = 0
-        self._openrouter_failures: int = 0
-        self._gemini_tripped_at: float = 0.0
-        self._openrouter_tripped_at: float = 0.0
+    # ── Provider calls ───────────────────────────────────────────────────────
+    def _gemini_enabled(self) -> bool:
+        return _is_configured(self.gemini_key) and _is_configured(self.gemini_model)
 
-    @staticmethod
-    def _clean_setting(value: str | None) -> str:
-        if value is None:
-            return ""
-        cleaned = str(value).strip()
-        while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"`", "'", '"'}:
-            cleaned = cleaned[1:-1].strip()
-        return cleaned
+    def _openrouter_enabled(self, vision: bool) -> bool:
+        model = self.openrouter_vision_model if vision else self.openrouter_model
+        return _is_configured(self.openrouter_key) and _is_configured(model)
 
-    @staticmethod
-    def _is_configured(value: str) -> bool:
-        return bool(value and value.lower() not in {"missing", "none", "null", "undefined"})
+    async def _call_gemini(
+        self, prompt: str, images: Sequence[ImagePart], json_mode: bool, system: Optional[str]
+    ) -> str:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.gemini_model}:generateContent"
+        )
+        parts: list[dict[str, Any]] = [
+            {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}}
+            for data, mime in images
+        ]
+        parts.append({"text": prompt})
+        payload: dict[str, Any] = {"contents": [{"role": "user", "parts": parts}]}
+        gen_cfg: dict[str, Any] = {}
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+        if gen_cfg:
+            payload["generationConfig"] = gen_cfg
+        if system:
+            payload["systemInstruction"] = {"parts": [{"text": system}]}
 
-    async def _call_gemini(self, prompt: str, client: httpx.AsyncClient) -> httpx.Response:
-        if not self._is_configured(self.gemini_key):
-            raise httpx.HTTPError("Gemini API key is not configured")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent"
-        params = {"key": self.gemini_key}
-        payload = {
-            "contents": [{
-                "parts": [{"text": prompt}]
-            }]
-        }
-        return await client.post(url, params=params, json=payload, timeout=30.0)
+        resp = await self._http().post(
+            url, json=payload, headers={"x-goog-api-key": self.gemini_key}
+        )
+        if resp.status_code != 200:
+            raise _ProviderFailure(resp.status_code, resp.text[:300])
+        data = resp.json()
+        try:
+            text = "".join(
+                p.get("text", "") for p in data["candidates"][0]["content"]["parts"]
+            )
+        except (KeyError, IndexError, TypeError):
+            reason = (data.get("promptFeedback") or {}).get("blockReason") or "no candidates"
+            raise _ProviderFailure(None, f"empty Gemini response ({reason})")
+        if not text.strip():
+            raise _ProviderFailure(None, "empty Gemini response")
+        return text
 
-    async def _call_openrouter(self, prompt: str, client: httpx.AsyncClient) -> httpx.Response:
-        if not self._is_configured(self.openrouter_key):
-            raise httpx.HTTPError("OpenRouter API key is not configured")
-        url = "https://openrouter.ai/api/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.openrouter_key}",
-            "Content-Type": "application/json"
-        }
-        payload = {
-            "model": self.openrouter_model,
-            "messages": [
-                {"role": "user", "content": prompt}
+    async def _call_openrouter(
+        self, prompt: str, images: Sequence[ImagePart], json_mode: bool, system: Optional[str]
+    ) -> str:
+        model = self.openrouter_vision_model if images else self.openrouter_model
+        if images:
+            content: Any = [{"type": "text", "text": prompt}] + [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode()}"},
+                }
+                for data, mime in images
             ]
-        }
-        return await client.post(url, headers=headers, json=payload, timeout=30.0)
+        else:
+            content = prompt
+        messages: list[dict[str, Any]] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": content})
 
-    def _extract_text_gemini(self, data: Dict[str, Any]) -> str:
+        resp = await self._http().post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {self.openrouter_key}",
+                "Content-Type": "application/json",
+                "X-Title": "SheetAgent",
+            },
+            json={"model": model, "messages": messages},
+        )
+        if resp.status_code != 200:
+            raise _ProviderFailure(resp.status_code, resp.text[:300])
         try:
-            return data["candidates"][0]["content"]["parts"][0]["text"]
-        except (KeyError, IndexError):
-            return ""
+            text = resp.json()["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError):
+            raise _ProviderFailure(None, "malformed OpenRouter response")
+        if not text.strip():
+            raise _ProviderFailure(None, "empty OpenRouter response")
+        return text
 
-    def _extract_text_openrouter(self, data: Dict[str, Any]) -> str:
-        try:
-            return data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError):
-            return ""
+    async def _with_retries(self, name: str, call) -> str:
+        attempts = max(1, settings.llm_max_retries + 1)
+        for attempt in range(1, attempts + 1):
+            try:
+                return await call()
+            except _ProviderFailure as e:
+                if e.status not in _RETRYABLE or attempt == attempts:
+                    raise
+                wait = min(_MAX_BACKOFF, 1.5 * attempt)
+                logger.warning("%s HTTP %s (attempt %d/%d), retrying in %.1fs",
+                               name, e.status, attempt, attempts, wait)
+                await asyncio.sleep(wait)
+            except httpx.TimeoutException:
+                if attempt == attempts:
+                    raise _ProviderFailure(408, "timeout")
+                logger.warning("%s timeout (attempt %d/%d)", name, attempt, attempts)
+            except httpx.HTTPError as e:
+                if attempt == attempts:
+                    raise _ProviderFailure(503, f"network error: {e}")
+                await asyncio.sleep(1.0)
+        raise _ProviderFailure(None, "unreachable")  # pragma: no cover
 
-    def _should_retry(self, status_code: int) -> bool:
-        """
-        Return True when the error is worth retrying on the other provider.
+    # ── Public API ───────────────────────────────────────────────────────────
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        images: Optional[Sequence[ImagePart]] = None,
+        json_mode: bool = False,
+        system: Optional[str] = None,
+    ) -> dict[str, Any]:
+        images = list(images or [])
+        vision = bool(images)
+        providers = []
+        if self._gemini_enabled():
+            providers.append(("gemini", self._call_gemini))
+        if self._openrouter_enabled(vision):
+            providers.append(("openrouter", self._call_openrouter))
 
-        429 = rate-limited    → try other provider
-        401 = unauthorized    → invalid/mis-scoped key, try other provider
-        403 = forbidden       → Gemini key lacks access to this model (e.g.
-                                 gemini-2.5-flash requires billing). Failover
-                                 to OpenRouter instead of giving up immediately.
-        404 = not found       → wrong model / endpoint / quoted env value
-        5xx = server error    → transient, try other provider
-        """
-        return status_code in (401, 403, 404, 429) or status_code >= 500
-
-    def _is_gemini_open(self) -> bool:
-        """True if Gemini circuit breaker is closed (allow calls)."""
-        import time
-        if self._gemini_failures < self._CB_THRESHOLD:
-            return True
-        if time.time() - self._gemini_tripped_at > self._CB_COOLDOWN:
-            # Cooldown expired — reset and allow a probe
-            self._gemini_failures = 0
-            logger.info("Circuit breaker RESET for Gemini (cooldown expired)")
-            return True
-        return False
-
-    def _is_openrouter_open(self) -> bool:
-        """True if OpenRouter circuit breaker is closed (allow calls)."""
-        import time
-        if self._openrouter_failures < self._CB_THRESHOLD:
-            return True
-        if time.time() - self._openrouter_tripped_at > self._CB_COOLDOWN:
-            self._openrouter_failures = 0
-            logger.info("Circuit breaker RESET for OpenRouter (cooldown expired)")
-            return True
-        return False
-
-    def _record_gemini_fail(self):
-        import time
-        self._gemini_failures += 1
-        if self._gemini_failures >= self._CB_THRESHOLD:
-            self._gemini_tripped_at = time.time()
-            logger.warning("Circuit breaker TRIPPED for Gemini (%d consecutive failures) — skipping for %ds",
-                           self._gemini_failures, self._CB_COOLDOWN)
-
-    def _record_openrouter_fail(self):
-        import time
-        self._openrouter_failures += 1
-        if self._openrouter_failures >= self._CB_THRESHOLD:
-            self._openrouter_tripped_at = time.time()
-            logger.warning("Circuit breaker TRIPPED for OpenRouter (%d consecutive failures) — skipping for %ds",
-                           self._openrouter_failures, self._CB_COOLDOWN)
-
-    async def generate(self, prompt: str) -> Dict[str, Any]:
-        """
-        Executes the failover logic with circuit breaker:
-        1. Try Gemini (if circuit breaker allows)
-        2. Try OpenRouter (if circuit breaker allows)
-        3. Retry Gemini one more time (if circuit breaker allows)
-        """
-        last_codes = []
-
-        gemini_enabled = (self._is_configured(self.gemini_key)
-                          and self._is_configured(self.gemini_model)
-                          and self._is_gemini_open())
-        openrouter_enabled = (self._is_configured(self.openrouter_key)
-                              and self._is_configured(self.openrouter_model)
-                              and self._is_openrouter_open())
-
-        if not gemini_enabled and not openrouter_enabled:
-            # Check if they're configured but circuit-breaker tripped
-            g_configured = self._is_configured(self.gemini_key) and self._is_configured(self.gemini_model)
-            o_configured = self._is_configured(self.openrouter_key) and self._is_configured(self.openrouter_model)
-            if g_configured or o_configured:
-                msg = "All LLM providers are temporarily unavailable (circuit breaker tripped). Will retry automatically."
-            else:
-                msg = "No LLM provider is configured. Set GEMINI_API_KEY or OPENROUTER_API_KEY."
+        if not providers:
             return {
                 "status": "error",
-                "message": msg,
-                "code_a": None,
-                "code_b": None,
+                "message": "No LLM provider is configured. Set GEMINI_API_KEY or OPENROUTER_API_KEY.",
+                "codes": [],
             }
 
-        logger.info(
-            "LLM failover start | gemini_enabled=%s | openrouter_enabled=%s",
-            gemini_enabled,
-            openrouter_enabled,
-        )
-        
-        async with httpx.AsyncClient() as client:
-            # --- Attempt 1: Provider A (Gemini) ---
-            attempt = 1
-            if gemini_enabled:
-                try:
-                    resp_a1 = await self._call_gemini(prompt, client)
-                    last_codes.append(resp_a1.status_code)
-                    logger.info("LLM attempt 1 Gemini status=%s", resp_a1.status_code)
+        tried: list[_Attempt] = []
+        for name, fn in providers:
+            breaker = self._breakers[name]
+            if not breaker.allow():
+                tried.append(_Attempt(name, None, "circuit open"))
+                continue
+            try:
+                text = await self._with_retries(
+                    name, lambda fn=fn: fn(prompt, images, json_mode, system)
+                )
+                breaker.ok()
+                if tried:
+                    logger.info("LLM success via %s after failover", name)
+                return {"status": "success", "text": text, "provider": name}
+            except _ProviderFailure as e:
+                breaker.fail()
+                tried.append(_Attempt(name, e.status, e.detail))
+                logger.warning("LLM %s failed: HTTP %s %s", name, e.status, e.detail[:160])
 
-                    if not self._should_retry(resp_a1.status_code):
-                        resp_a1.raise_for_status()
-                        self._gemini_failures = 0  # Reset on success
-                        logger.info("Request successful using Provider A (Gemini) on Attempt 1")
-                        return {
-                            "status": "success",
-                            "text": self._extract_text_gemini(resp_a1.json()),
-                            "provider": "Gemini"
-                        }
-                    else:
-                        self._record_gemini_fail()
-                except httpx.HTTPError as e:
-                    status = getattr(e.response, "status_code", 503) if hasattr(e, "response") else 503
-                    if len(last_codes) == 0:
-                        last_codes.append(status)
-                    logger.warning("LLM attempt 1 Gemini failed status=%s", status)
-                    self._record_gemini_fail()
-                    if not self._should_retry(status) and not openrouter_enabled:
-                        code_a = last_codes[0] if len(last_codes) > 0 else None
-                        return {
-                            "status": "error",
-                            "message": f"Gemini Client Error: {e}",
-                            "code_a": str(code_a).replace("429", "rate_limited") if code_a == 429 else code_a,
-                            "code_b": None
-                        }
+        all_rate_limited = all(a.status == 429 for a in tried) and bool(tried)
+        parts = []
+        for a in tried:
+            if a.status == 429:
+                # Wording matters: quota_helper treats "429"/"rate limit" as a quota error,
+                # which is only true when every provider was rate-limited.
+                parts.append(f"{a.provider}: 429 rate limited" if all_rate_limited
+                             else f"{a.provider}: temporarily throttled")
+            elif a.status:
+                parts.append(f"{a.provider}: HTTP {a.status}")
             else:
-                last_codes.append(None)
+                parts.append(f"{a.provider}: {a.detail}")
+        message = "All providers exhausted (" + "; ".join(parts) + ")"
+        if any(a.status == 404 for a in tried):
+            message += ". Check GEMINI_MODEL / OPENROUTER_MODEL names."
+        elif any(a.status in (401, 403) for a in tried):
+            message += ". Check your API keys."
+        return {"status": "error", "message": message, "codes": [a.status for a in tried]}
 
-            if openrouter_enabled:
-                # --- Attempt 2: Provider B (OpenRouter) ---
-                attempt = 2
-                try:
-                    resp_b = await self._call_openrouter(prompt, client)
-                    last_codes.append(resp_b.status_code)
-                    logger.info("LLM attempt 2 OpenRouter status=%s", resp_b.status_code)
 
-                    if not self._should_retry(resp_b.status_code):
-                        resp_b.raise_for_status()
-                        self._openrouter_failures = 0  # Reset on success
-                        logger.info("Request successful using Provider B (OpenRouter) on Attempt 2")
-                        return {
-                            "status": "success",
-                            "text": self._extract_text_openrouter(resp_b.json()),
-                            "provider": "OpenRouter"
-                        }
-                    else:
-                        self._record_openrouter_fail()
-                except httpx.HTTPError as e:
-                    status = getattr(e.response, "status_code", 503) if hasattr(e, "response") else 503
-                    if len(last_codes) == 1:
-                        last_codes.append(status)
-                    logger.warning("LLM attempt 2 OpenRouter failed status=%s", status)
-                    self._record_openrouter_fail()
-                    if not self._should_retry(status):
-                        code_a = last_codes[0] if len(last_codes) > 0 else None
-                        code_b = last_codes[1] if len(last_codes) > 1 else None
-                        return {
-                            "status": "error",
-                            "message": f"OpenRouter Client Error: {e}",
-                            "code_a": str(code_a).replace("429", "rate_limited") if code_a == 429 else code_a,
-                            "code_b": code_b
-                        }
-            else:
-                if len(last_codes) == 1:
-                    last_codes.append(None)
-
-            if gemini_enabled and self._is_gemini_open():
-                # --- Attempt 3: Provider A (Gemini) Once More ---
-                attempt = 3
-                try:
-                    resp_a2 = await self._call_gemini(prompt, client)
-                    last_codes.append(resp_a2.status_code)
-                    logger.info("LLM attempt 3 Gemini status=%s", resp_a2.status_code)
-
-                    if not self._should_retry(resp_a2.status_code):
-                        resp_a2.raise_for_status()
-                        self._gemini_failures = 0  # Reset on success
-                        logger.info("Request successful using Provider A (Gemini) on Attempt 3")
-                        return {
-                            "status": "success",
-                            "text": self._extract_text_gemini(resp_a2.json()),
-                            "provider": "Gemini"
-                        }
-                    else:
-                        self._record_gemini_fail()
-                except httpx.HTTPError as e:
-                    status = getattr(e.response, "status_code", 503) if hasattr(e, "response") else 503
-                    if len(last_codes) == 2:
-                        last_codes.append(status)
-                    logger.warning("LLM attempt 3 Gemini failed status=%s", status)
-                    self._record_gemini_fail()
-                
-            # If all 3 attempts fail or we get 429/5xx on the 3rd attempt, return standardized JSON error
-            code_a = last_codes[0] if len(last_codes) > 0 else None
-            code_b = last_codes[1] if len(last_codes) > 1 else None
-            
-            logger.error("All providers exhausted. No sensitive keys logged.")
-            
-            error_msg = "All providers exhausted"
-            if code_b == 404:
-                error_msg = "OpenRouter returned 404 (Model Not Found). Please check OPENROUTER_MODEL."
-            elif code_b == 401:
-                error_msg = "OpenRouter returned 401 (Unauthorized). Please check OPENROUTER_API_KEY."
-
-            return {
-                "status": "error", 
-                "message": error_msg, 
-                "code_a": str(code_a).replace("429", "rate_limited") if code_a == 429 else code_a,
-                "code_b": code_b
-            }
-
-# Instantiable Controller
 llm_controller = LLMFailoverController()
-

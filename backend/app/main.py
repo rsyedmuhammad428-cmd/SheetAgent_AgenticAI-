@@ -1,9 +1,4 @@
-"""
-main.py — CORS Fix
-The backend CORS settings are a secondary defence.
-Primary fix is nginx routing (same-origin).
-But we also set CORS correctly here for direct API access.
-"""
+"""SheetAgent AI — FastAPI application."""
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -25,6 +20,8 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     from app.models.database import init_db
     await init_db()
+    from app.api.routes.auth import _init_db as init_auth_tables
+    await init_auth_tables()
 
     try:
         from app.services.memory_service import init_memory_db
@@ -37,12 +34,13 @@ async def lifespan(app: FastAPI):
                 "excels", "charts", "reports", "logs", "memory", "temp"]:
         (settings.workspace_path / sub).mkdir(exist_ok=True)
 
-    try:
-        from app.services.session_store import session_store
-        from app.api.routes.phase3 import set_sessions_store as set_p3
-        set_p3(session_store)
-    except Exception as e:
-        logger.warning(f"Phase3 wiring skipped: {e}")
+    if settings.enable_legacy_api:
+        try:
+            from app.services.session_store import session_store
+            from app.api.routes.phase3 import set_sessions_store as set_p3
+            set_p3(session_store)
+        except Exception as e:
+            logger.warning(f"Phase3 wiring skipped: {e}")
 
     if settings.sentry_dsn:
         try:
@@ -51,25 +49,26 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
 
-    logger.info(f"SheetAgent AI v5.0.0 started | env={settings.environment}")
+    logger.info(f"SheetAgent AI v6.0.0 started | env={settings.environment}")
     yield
+    from app.services.llm_failover import llm_controller
+    await llm_controller.aclose()
     logger.info("SheetAgent AI shutdown")
 
 
 app = FastAPI(
     title="SheetAgent AI",
-    version="5.0.0",
+    version="6.0.0",
     lifespan=lifespan,
     docs_url="/docs",
     redoc_url=None,
 )
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
-# Allow all origins — nginx is the primary CORS handler.
-# This allows direct API calls during development without nginx.
+# nginx serves frontend and API from one origin; this covers direct API access.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origins,
+    allow_origins=settings.cors_origin_list,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -89,9 +88,9 @@ except Exception as e:
 @app.middleware("http")
 async def request_middleware(request: Request, call_next):
     rid = str(uuid.uuid4())[:8]
-    start = time.time()
+    start = time.perf_counter()
     response = await call_next(request)
-    ms = round((time.time() - start) * 1000)
+    ms = round((time.perf_counter() - start) * 1000)
     response.headers["X-Request-ID"] = rid
     response.headers["X-Response-Time"] = f"{ms}ms"
     if request.url.path not in ("/health", "/ready"):
@@ -102,9 +101,10 @@ async def request_middleware(request: Request, call_next):
 @app.exception_handler(Exception)
 async def global_handler(request: Request, exc: Exception):
     logger.error(f"Unhandled: {request.url.path} — {exc}", exc_info=True)
+    message = "An internal error occurred." if settings.is_production else str(exc)
     return JSONResponse(
         status_code=500,
-        content={"error": "internal_server_error", "message": str(exc)},
+        content={"error": "internal_server_error", "message": message},
     )
 
 # ── Prometheus (optional) ─────────────────────────────────────────────────────
@@ -115,8 +115,7 @@ except Exception:
     pass
 
 # ── Core routers ──────────────────────────────────────────────────────────────
-from app.api.routes import upload, workspace, ws
-from app.api.routes.agent    import router as agent_router
+from app.api.routes import upload, ws
 from app.api.routes.auth     import router as auth_router
 from app.api.routes.health   import router as health_router
 from app.api.routes.download import router as download_router
@@ -125,21 +124,22 @@ from app.api.routes.chat     import router as chat_router
 app.include_router(auth_router)
 app.include_router(health_router)
 app.include_router(upload.router,    prefix="/api/upload",   tags=["upload"])
-app.include_router(agent_router,     prefix="/api/agent",    tags=["agent"])
-app.include_router(workspace.router, prefix="/api/workspace",tags=["workspace"])
 app.include_router(ws.router,        prefix="/ws",           tags=["websocket"])
 app.include_router(download_router,  prefix="/api/download", tags=["download"])
 app.include_router(chat_router,      prefix="/api/chat",     tags=["chat"])
 
-# ── Phase 2-4 routers (optional) ─────────────────────────────────────────────
-for name, module_path, prefix, tag in [
-    ("phase2", "app.api.routes.phase2", "/api/p2",     "phase2"),
-    ("phase3", "app.api.routes.phase3", "/api/ocr",    "ocr"),
-    ("phase4", "app.api.routes.phase4", "/api/memory", "memory"),
-]:
-    try:
-        import importlib
-        mod = importlib.import_module(module_path)
-        app.include_router(mod.router, prefix=prefix, tags=[tag])
-    except Exception as e:
-        logger.warning(f"{name} routes skipped: {e}")
+# ── Legacy routers (off by default; not used by the web UI and not per-user) ──
+if settings.enable_legacy_api:
+    import importlib
+    for name, module_path, prefix, tag in [
+        ("agent",     "app.api.routes.agent",     "/api/agent",     "agent"),
+        ("workspace", "app.api.routes.workspace", "/api/workspace", "workspace"),
+        ("phase2",    "app.api.routes.phase2",    "/api/p2",        "phase2"),
+        ("phase3",    "app.api.routes.phase3",    "/api/ocr",       "ocr"),
+        ("phase4",    "app.api.routes.phase4",    "/api/memory",    "memory"),
+    ]:
+        try:
+            mod = importlib.import_module(module_path)
+            app.include_router(mod.router, prefix=prefix, tags=[tag])
+        except Exception as e:
+            logger.warning(f"{name} routes skipped: {e}")

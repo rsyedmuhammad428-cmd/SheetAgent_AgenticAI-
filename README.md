@@ -415,35 +415,36 @@ that shadcn/ui wraps with Tailwind styles:
 
 ## 🤖 AI & Agent System
 
-### How the Multi-Agent Pipeline Works
+### How the Conversational Agent Works
 
 ```
-User Message
+User message (+ optional uploaded file)
      │
      ▼
-┌─────────────────┐
-│   chat_agent    │  1. Parse inline data (7 strategies)
-│ Intent classify │  2. Classify intent: CREATE / PROCESS /
-│  (keyword-based)│     ANALYZE / QUESTION / CLARIFY
-└────────┬────────┘
-         │
-   ┌─────┴──────────────────────────────────────┐
-   │                    │                        │
-   ▼                    ▼                        ▼
-CREATE              PROCESS                  QUESTION
-   │                    │                        │
-   ▼                    ▼                        ▼
-intelligence_engine  file_extractor         Gemini answer
- ├─ understand task   ├─ CSV → pandas
- ├─ design workbook   ├─ PDF → pdfplumber
- └─ chart/cond rules  ├─ Image → Vision OCR
-                      └─ Excel → openpyxl
-         │
-         ▼
-   cleaning_agent     (normalize types, remove nulls)
-         │
-         ▼
-   excel_generator    (build .xlsx with openpyxl)
+ChatState loaded from DB (Redis cache if available)
+  history · active file + extracted rows · active workbook · preferences · ops log
+     │
+     ▼
+┌──────────────────────┐
+│  intent_router (LLM) │  one structured JSON call, validated with Pydantic,
+│  + _sanity repairs   │  keyword fallback if no provider is reachable
+└──────────┬───────────┘
+           │
+ ┌─────────┬──────────┼───────────┬────────────┬───────────────────┐
+ ▼         ▼          ▼           ▼            ▼                   ▼
+create   extract     edit       analyze      answer        ask_clarification
+ │         │          │           │            │
+ │         │          ▼           ▼            ▼
+ │         │     sheet_ops    sheet_ops     LLM reply grounded in
+ │         │     (exact ops,  run_analysis  file text + workbook
+ │         │     live         (exact numbers profile + history
+ │         │     formulas)     → LLM explains)
+ ▼         ▼
+CSV parsed locally / file_extractor (CSV, Excel, PDF, Word, image via vision)
+intelligence_engine (title, charts, formatting)
+           │
+           ▼
+   excel_generator    (build .xlsx with openpyxl, saved to excels/<user_id>/)
    ├─ Heading row (merged, white text on dark bg)
    ├─ Column headers + auto-filter
    ├─ Data rows with alternating fill
@@ -453,18 +454,28 @@ intelligence_engine  file_extractor         Gemini answer
    └─ Executive Dashboard sheet (KPI cards, insights)
          │
          ▼
-   WebSocket event → frontend "excel_ready"
-   Download card appears in chat
+   Response: text + download action + sheet/chart preview for the UI
+   Progress lines stream over the WebSocket while the agent works
 ```
+
+**Edit operations** (`app/agents/sheet_ops.py`): add/remove/rename/reorder
+columns, add/remove rows, update cells (by row number or condition), formulas
+(`[Math] + [Physics]`, `IF([Total] >= 200, "Pass", "Fail")`, `ROUND`, `SUM`,
+`AVERAGE`…), sort, filter, remove duplicates, total/average rows, title, theme
+and chart. Formula columns stay live: they are recalculated after every edit.
+Formulas run in a restricted AST evaluator (no `eval`).
 
 ### AI Model Strategy
 
 ```
-Primary:  Google Gemini 1.5 Flash (free, 15 req/min)
-             │ 403 / 429 / 500
+Primary:  Gemini (GEMINI_MODEL, default gemini-2.5-flash) — text + images
+             │ 429/5xx: short retries · 400/401/403/404: fail over at once
              ▼
-Fallback: OpenRouter → meta-llama/llama-3.1-8b-instruct
+Fallback: OpenRouter — OPENROUTER_MODEL for text,
+                       OPENROUTER_VISION_MODEL (default openai/gpt-4o-mini) for images
 ```
+A circuit breaker skips a provider that keeps failing, and one shared HTTP
+client is reused for all calls.
 
 ---
 
@@ -476,24 +487,22 @@ Fallback: OpenRouter → meta-llama/llama-3.1-8b-instruct
 User              — id, email, full_name, hashed_pw, created_at
 ChatSession       — id (=session_id), user_id, title, message_count, created_at, updated_at
 ChatMessageRecord — id, session_id, role, text, action_json, created_at
-SessionRecord     — id, file_name, state_json (ephemeral agent state, 24h TTL via Redis)
+SessionRecord     — id ("chat:<session_id>"), state_json = conversation memory (ChatState)
 ```
 
-### Redis (Session Store)
-- Stores `AgentState` JSON per session (24h TTL)
-- AgentState holds: extracted_data, cleaned_data, workbook design, file paths
-- Falls back to in-memory dict if Redis unavailable
+### Conversation Memory
+- `ChatState` (app/services/conversation_store.py): last 40 turns, uploaded
+  file + extracted text/rows, active workbook (columns, rows, formulas,
+  theme, chart), preferences, operations log, pending style choice.
+- The **database is the source of truth**, so memory survives restarts and is
+  shared by all workers (`WEB_CONCURRENCY` > 1 is safe). Redis, when
+  connected, is only a read-through cache.
 
 ### File Workspace (Docker volume)
 ```
 /app/workspace/
-├── incoming/     Raw uploaded files
-├── processing/   Files being actively worked on
-├── extracted/    Data extracted from files
-├── cleaned/      Normalised/cleaned data
-├── excels/       Generated .xlsx output files ← download from here
-├── charts/       Chart image files
-└── reports/      Summary reports
+├── incoming/<user_id>/   Uploaded files (only their owner can use them)
+└── excels/<user_id>/     Generated .xlsx files (owner-only download)
 ```
 
 ---
@@ -525,19 +534,28 @@ Login    → bcrypt.verify(password, hash) → JWT token (72h expiry)
 | GET | `/api/auth/me` | Get current user |
 | POST | `/api/auth/logout` | Sign out |
 
+All chat, upload and download endpoints require `Authorization: Bearer <token>`.
+
 ### Chat
 | Method | Path | Description |
 |---|---|---|
-| POST | `/api/chat/` | Send message → `{text, intent, action, session_id}` |
+| POST | `/api/chat/` | Send message → `{text, intent, action, session_id}`; `action.preview` / `action.chart` carry the sheet and chart preview |
 | GET | `/api/chat/history` | List user's chat sessions |
 | GET | `/api/chat/history/{id}` | Get messages for one session |
-| DELETE | `/api/chat/history/{id}` | Delete a session |
+| GET | `/api/chat/session/{id}` | What the session remembers (sheet preview, file, last Excel) |
+| DELETE | `/api/chat/history/{id}` | Delete a session, its messages and memory |
+
+Chat commands: `/help`, `/export`, `/style` (theme + chart picker), `/reset`.
 
 ### Files
 | Method | Path | Description |
 |---|---|---|
-| POST | `/api/upload/` | Upload file → `{session_id, file_path}` |
-| GET | `/api/download/excel/{filename}` | Download `.xlsx` |
+| POST | `/api/upload/` | Upload file → `{file_path, file_name, ...}` (stored under the user's folder) |
+| GET | `/api/download/excel/{filename}` | Download your `.xlsx` |
+| GET | `/api/download/list` | List your `.xlsx` files |
+
+Legacy pipeline routes (`/api/agent`, `/api/p2`, `/api/ocr`, `/api/memory`,
+`/api/workspace`) are off unless `ENABLE_LEGACY_API=true`.
 
 ### System
 | Method | Path | Description |
@@ -552,9 +570,11 @@ Login    → bcrypt.verify(password, hash) → JWT token (72h expiry)
 
 ```env
 # ── AI Keys ──────────────────────────────────────────────────
-GEMINI_API_KEY=AIzaSy...           # Google AI Studio → free
-GEMINI_MODEL=gemini-1.5-flash      # Free model (no billing needed)
+GEMINI_API_KEY=AIzaSy...           # Google AI Studio
+GEMINI_MODEL=gemini-2.5-flash      # used for text and images
 OPENROUTER_API_KEY=sk-or-...       # openrouter.ai → fallback AI
+OPENROUTER_MODEL=meta-llama/llama-3.1-8b-instruct
+OPENROUTER_VISION_MODEL=openai/gpt-4o-mini   # must accept images
 
 # ── Database ──────────────────────────────────────────────────
 DATABASE_URL=postgresql+asyncpg://user:pass@host/db?ssl=require
@@ -564,24 +584,41 @@ DATABASE_URL=postgresql+asyncpg://user:pass@host/db?ssl=require
 REDIS_URL=redis://:password@host:6379
 
 # ── Security ──────────────────────────────────────────────────
-SECRET_KEY=your-random-64-char-string
+SECRET_KEY=your-random-64-char-string   # required (32+ chars) in production
 
 # ── App Config ────────────────────────────────────────────────
 ENVIRONMENT=production
 LOG_LEVEL=INFO
-CORS_ORIGINS=["https://your-app.vercel.app"]
+CORS_ORIGINS=https://your-app.vercel.app   # comma-separated or JSON array
+ASK_STYLE_BEFORE_CREATE=false              # true = always show theme/chart pickers
+ENABLE_LEGACY_API=false
 ```
+
+The backend refuses to start with `ENVIRONMENT=production` and a missing or
+default `SECRET_KEY`. Generate one with
+`python -c "import secrets; print(secrets.token_urlsafe(48))"`.
 
 ---
 
 ## 🔄 How Each Feature Works
 
-### Human-in-the-Loop (Clarification System)
-When the user sends a vague request ("make a sheet"), the agent asks for
-clarification instead of guessing. When data is detected, it offers
-enhancement options (Basic / + Chart / + Dashboard / Full) as clickable
-buttons. The pending task is stored in `_PENDING[session_id]` and resumed
-when the user responds.
+### Style Choices (optional Human-in-the-Loop)
+Workbooks are built straight away using the theme/chart the user mentioned
+("make it green with a pie chart"), their remembered preference, or the
+defaults (blue, bar). The theme and chart pickers appear only when the user
+asks to choose, types `/style`, or `ASK_STYLE_BEFORE_CREATE=true`. Typing
+"green" or "pie" instead of clicking also works. The pending choice is
+stored in the session memory, so it survives restarts.
+
+### Testing
+```bash
+cd backend
+pip install -r requirements-dev.txt
+pytest            # 83 tests; LLM calls are faked, no API keys needed
+```
+Covers provider failover and vision payloads, image extraction, intent
+routing, spreadsheet operations and formulas, CSV/Excel extraction, session
+persistence, auth and per-user file isolation, and full chat flows.
 
 ### Multi-page PDF Support
 pdfplumber extracts tables page by page. Smart header detection compares
